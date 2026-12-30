@@ -1,0 +1,945 @@
+// 局域网安全互联服务端：HTTPS (TLS 1.3 配对接口) + WSS (双模式复用长连接)
+// 无 Electron 强依赖（通过构造参数注入 dataDir / codec / callbacks），便于全链路自动化测试。
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { createServer, type Server as HttpsServer } from 'node:https'
+import { hostname, networkInterfaces } from 'node:os'
+import type { Duplex } from 'node:stream'
+import { WebSocket, WebSocketServer } from 'ws'
+import {
+  DEFAULT_LAN_PORT,
+  type ActivePairingSession,
+  type AudioPurpose,
+  type LanActivitySource,
+  type LanLastActivity,
+  type LanNetworkInterface,
+  type LanStatus,
+  type PhoneMode,
+  type VirtualMicState
+} from '../../shared/lan-types'
+import { loadOrCreateServerCert, type SecretCodec, type ServerCertBundle } from './certs'
+import { LanDiscoveryResponder } from './discovery'
+import { PairingManager, type StoredPairedDevice } from './pairing'
+import { PhoneAudioSessionManager, type FinishedPhoneAudio } from './phone-source'
+import {
+  decodeAudioFrame,
+  IdempotencyCache,
+  PROTOCOL_VERSION,
+  TARGET_CHANNELS,
+  TARGET_FRAME_MS,
+  TARGET_SAMPLE_RATE,
+  type AudioCancelMsg,
+  type AudioEndMsg,
+  type AudioResultPayload,
+  type AudioStartMsg,
+  type ClientControlMsg,
+  type TextAckPayload,
+  type TextSendMsg
+} from './protocol'
+
+const HEARTBEAT_INTERVAL_MS = 10_000
+const HEARTBEAT_TIMEOUT_MS = 25_000
+const MAX_HTTP_BODY_BYTES = 16 * 1024
+const PORT_SCAN_RANGE = 30
+
+export interface LanServerCallbacks {
+  getHelloState: () => {
+    micSelected: boolean
+    asrEngine: string
+    muteWhileDictating: boolean
+    virtualMicReady?: boolean
+    virtualMicSinkLabel?: string
+    virtualMicInputLabel?: string
+    refineReady?: boolean
+    refineModelLabel?: string
+  }
+  getVirtualMicState?: () => VirtualMicState
+  onAudioStart: (
+    session: AudioStartMsg,
+    purpose: AudioPurpose,
+    device: StoredPairedDevice
+  ) => Promise<{ ok: true } | { ok: false; error: string }>
+  onAudioPcm: (sessionId: string, purpose: AudioPurpose, samples: Float32Array, rms: number) => void
+  onAudioEnd: (finished: FinishedPhoneAudio, device: StoredPairedDevice) => Promise<AudioResultPayload>
+  onAudioCancel: (sessionId: string, purpose: AudioPurpose, reason: string) => void
+  onAudioAbortDisconnect: (sessionId: string, purpose: AudioPurpose) => void
+  onTextSend: (msg: TextSendMsg, device: StoredPairedDevice) => Promise<TextAckPayload>
+  onStatusChanged?: (status: LanStatus) => void
+  onAudioLevel?: (level: number) => void
+}
+
+export interface LanServerOptions {
+  dataDir: string
+  preferredPort?: number
+  discoveryPort?: number // 局域网 UDP 同身份发现端口（默认 48766，传 0 可禁用或使用随机端口）
+  enableDiscovery?: boolean // 默认 true（单测中若无需 UDP 广播可显式关闭）
+  host?: string // 具体的单一本地 IPv4 绑定地址（严禁 0.0.0.0 通配）；未指定时自动选取首选私有网卡
+  codec?: SecretCodec
+  pairingTtlMs?: number
+  callbacks: LanServerCallbacks
+}
+
+const VIRTUAL_IFACE_RE =
+  /(vEthernet|WSL|Hyper-V|Docker|VirtualBox|VMware|Tailscale|ZeroTier|Loopback|Npcap|Bluetooth|TAP|TUN)/i
+
+/**
+ * 枚举本机可用于绑定的 IPv4 网络接口（不包含 0.0.0.0 通配）。
+ * 优先列出真实 Wi-Fi / 以太网私有网段接口，末尾附带 127.0.0.1 供本机回环调试。
+ */
+export function listLanNetworkInterfaces(): LanNetworkInterface[] {
+  const ifaces = networkInterfaces()
+  const scored: Array<LanNetworkInterface & { score: number }> = []
+  const seenIp = new Set<string>()
+
+  for (const [name, list] of Object.entries(ifaces)) {
+    if (!list) continue
+    for (const addr of list) {
+      if (addr.family !== 'IPv4') continue
+      if (addr.address.startsWith('169.254.')) continue
+      if (seenIp.has(addr.address)) continue
+      seenIp.add(addr.address)
+
+      const isLoopback = addr.internal || addr.address === '127.0.0.1'
+      const isVirtual = !isLoopback && VIRTUAL_IFACE_RE.test(name)
+      let score = 0
+      if (isLoopback) score -= 100
+      if (isVirtual) score -= 50
+      if (/(wi-?fi|wlan|无线)/i.test(name)) score += 30
+      else if (/(ethernet|以太网|eth)/i.test(name)) score += 20
+      if (addr.address.startsWith('192.168.')) score += 15
+      else if (addr.address.startsWith('10.')) score += 10
+      else if (/^172\.(1[6-9]|2\d|3[01])\./.test(addr.address)) score += 5
+
+      scored.push({
+        name: isLoopback ? `${name} (本机回环)` : name,
+        ip: addr.address,
+        isVirtual,
+        isLoopback,
+        recommended: false,
+        score
+      })
+    }
+  }
+
+  scored.sort((a, b) => b.score - a.score)
+  const firstNonLoopback = scored.find((x) => !x.isLoopback && !x.isVirtual) ?? scored.find((x) => !x.isLoopback)
+  if (firstNonLoopback) firstNonLoopback.recommended = true
+
+  if (!seenIp.has('127.0.0.1')) {
+    scored.push({
+      name: 'Loopback (本机回环)',
+      ip: '127.0.0.1',
+      isVirtual: false,
+      isLoopback: true,
+      recommended: !firstNonLoopback,
+      score: -100
+    })
+  }
+
+  return scored.map(({ score: _s, ...item }) => item)
+}
+
+export function listLanIpv4Addresses(): string[] {
+  const list = listLanNetworkInterfaces().filter((x) => !x.isLoopback)
+  return list.length ? list.map((x) => x.ip) : ['127.0.0.1']
+}
+
+export function pickDefaultBindAddress(interfaces = listLanNetworkInterfaces()): string {
+  const best = interfaces.find((x) => x.recommended) ?? interfaces.find((x) => !x.isLoopback) ?? interfaces[0]
+  return best?.ip ?? '127.0.0.1'
+}
+
+export function isWildcardHost(host: string): boolean {
+  const h = host.trim()
+  return !h || h === '0.0.0.0' || h === '::' || h === '*'
+}
+
+function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let total = 0
+    req.on('data', (chunk: Buffer) => {
+      total += chunk.length
+      if (total > MAX_HTTP_BODY_BYTES) {
+        req.destroy()
+        reject(new Error('请求体过大'))
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      try {
+        const raw = Buffer.concat(chunks).toString('utf8')
+        resolve(raw ? (JSON.parse(raw) as Record<string, unknown>) : {})
+      } catch {
+        reject(new Error('JSON 格式无效'))
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
+function writeJson(res: ServerResponse, status: number, body: unknown): void {
+  const text = JSON.stringify(body)
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(text),
+    'Cache-Control': 'no-store'
+  })
+  res.end(text)
+}
+
+export class LanBridgeServer {
+  private readonly cert: ServerCertBundle
+  private readonly pairing: PairingManager
+  private readonly discovery: LanDiscoveryResponder | null
+  private readonly audioSessions = new PhoneAudioSessionManager()
+  private readonly audioResults = new IdempotencyCache<AudioResultPayload>(200)
+  private readonly audioProcessing = new Map<string, Promise<AudioResultPayload>>()
+  private readonly textResults = new IdempotencyCache<TextAckPayload>(200)
+  private readonly textProcessing = new Map<string, Promise<TextAckPayload>>()
+
+  private httpsServer: HttpsServer | null = null
+  private wss: WebSocketServer | null = null
+  private port = DEFAULT_LAN_PORT
+  private bindAddress = ''
+  private running = false
+  private lastError: string | undefined
+
+  private activeWs: WebSocket | null = null
+  private activeDevice: StoredPairedDevice | null = null
+  private activeMode: PhoneMode = 'mic'
+  private activeSource: LanActivitySource = 'idle'
+  private lastPongAt = 0
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null
+  private phoneAudioLevel = 0
+  private lastLevelEmitAt = 0
+  private lastActivity: LanLastActivity | null = null
+
+  constructor(private readonly opts: LanServerOptions) {
+    this.cert = loadOrCreateServerCert(opts.dataDir, opts.codec)
+    this.pairing = new PairingManager(opts.dataDir, opts.pairingTtlMs)
+    this.port = opts.preferredPort ?? DEFAULT_LAN_PORT
+    this.bindAddress = this.resolveBindAddress(opts.host)
+    this.discovery =
+      opts.enableDiscovery === false
+        ? null
+        : new LanDiscoveryResponder({
+            port: opts.discoveryPort,
+            getIdentity: () => ({
+              running: this.running,
+              serverId: this.cert.serverId,
+              certFingerprint: this.cert.fingerprint,
+              bindAddress: this.bindAddress,
+              wsPort: this.port
+            })
+          })
+  }
+
+  get serverId(): string {
+    return this.cert.serverId
+  }
+
+  private resolveBindAddress(candidate?: string): string {
+    const ifaces = listLanNetworkInterfaces()
+    const trimmed = candidate?.trim() ?? ''
+    if (trimmed && !isWildcardHost(trimmed) && ifaces.some((i) => i.ip === trimmed)) {
+      return trimmed
+    }
+    return pickDefaultBindAddress(ifaces)
+  }
+
+  get serverPort(): number {
+    return this.port
+  }
+
+  get currentBindAddress(): string {
+    return this.bindAddress
+  }
+
+  get isRunning(): boolean {
+    return this.running
+  }
+
+  get certFingerprint(): string {
+    return this.cert.fingerprint
+  }
+
+  get certShortCode(): string {
+    return this.cert.shortCode
+  }
+
+  get isPhoneConnected(): boolean {
+    return Boolean(this.activeWs && this.activeWs.readyState === WebSocket.OPEN && this.activeDevice)
+  }
+
+  get isPhoneRecording(): boolean {
+    return this.audioSessions.isRecording
+  }
+
+  async setBindAddress(ip: string): Promise<void> {
+    const trimmed = ip.trim()
+    if (isWildcardHost(trimmed)) {
+      throw new Error('不允许监听通配地址（如 0.0.0.0），请选择具体的本地网络接口')
+    }
+    const ifaces = listLanNetworkInterfaces()
+    if (!ifaces.some((i) => i.ip === trimmed)) {
+      throw new Error(`所选网络接口不可用：${trimmed}`)
+    }
+    const wasRunning = this.running
+    const changed = this.bindAddress !== trimmed
+    this.bindAddress = trimmed
+    if (wasRunning && changed) {
+      await this.stop()
+      await this.start(trimmed)
+    } else {
+      this.emitStatus()
+    }
+  }
+
+  refreshInterfaces(): LanStatus {
+    const ifaces = listLanNetworkInterfaces()
+    if (!ifaces.some((i) => i.ip === this.bindAddress)) {
+      this.bindAddress = pickDefaultBindAddress(ifaces)
+    }
+    this.emitStatus()
+    return this.getStatus()
+  }
+
+  async start(explicitHost?: string): Promise<number> {
+    if (explicitHost !== undefined) {
+      const trimmed = explicitHost.trim()
+      if (isWildcardHost(trimmed)) {
+        throw new Error('不允许监听通配地址（如 0.0.0.0），请选择具体的本地网络接口')
+      }
+      this.bindAddress = this.resolveBindAddress(trimmed)
+    } else {
+      this.bindAddress = this.resolveBindAddress(this.bindAddress)
+    }
+
+    if (this.running) return this.port
+    const host = this.bindAddress
+    if (isWildcardHost(host)) {
+      throw new Error('未找到可用的本地网络接口，无法启动局域网接收器')
+    }
+    const basePort = this.opts.preferredPort ?? DEFAULT_LAN_PORT
+
+    for (let offset = 0; offset <= PORT_SCAN_RANGE; offset++) {
+      const candidate = basePort === 0 ? 0 : basePort + offset
+      try {
+        const bound = await this.listenOn(host, candidate)
+        this.port = bound
+        this.running = true
+        this.lastError = undefined
+        await this.discovery?.start()
+        this.emitStatus()
+        return bound
+      } catch (err: any) {
+        if (err?.code === 'EADDRINUSE' && basePort !== 0 && offset < PORT_SCAN_RANGE) continue
+        this.lastError = err instanceof Error ? err.message : String(err)
+        this.emitStatus()
+        throw err
+      }
+    }
+    throw new Error('局域网服务端口均被占用')
+  }
+
+  private listenOn(host: string, port: number): Promise<number> {
+    return new Promise((resolve, reject) => {
+      const server = createServer(
+        {
+          cert: this.cert.certPem,
+          key: this.cert.keyPem,
+          minVersion: 'TLSv1.2'
+        },
+        (req, res) => void this.handleHttp(req, res)
+      )
+
+      const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 })
+      server.on('upgrade', (req, socket, head) => this.handleUpgrade(req, socket, head, wss))
+
+      const onErr = (err: Error) => {
+        server.close()
+        wss.close()
+        reject(err)
+      }
+      server.once('error', onErr)
+      server.listen(port, host, () => {
+        server.off('error', onErr)
+        this.httpsServer = server
+        this.wss = wss
+        const addr = server.address()
+        const actualPort = typeof addr === 'object' && addr ? addr.port : port
+        resolve(actualPort)
+      })
+    })
+  }
+
+  async stop(): Promise<void> {
+    this.stopHeartbeat()
+    this.pairing.cancelSession()
+    this.running = false
+    await this.discovery?.stop()
+    if (this.audioSessions.isRecording) {
+      const aborted = this.audioSessions.abort()
+      if (aborted) this.opts.callbacks.onAudioAbortDisconnect(aborted.sessionId, aborted.purpose)
+    }
+    if (this.activeWs) {
+      try {
+        this.activeWs.close(1001, 'SERVER_STOPPING')
+      } catch {}
+      this.activeWs = null
+      this.activeDevice = null
+    }
+    await new Promise<void>((resolve) => {
+      if (!this.wss) return resolve()
+      this.wss.close(() => resolve())
+      this.wss = null
+    })
+    await new Promise<void>((resolve) => {
+      if (!this.httpsServer) return resolve()
+      this.httpsServer.close(() => resolve())
+      this.httpsServer = null
+    })
+    this.activeSource = 'idle'
+    this.phoneAudioLevel = 0
+    this.emitStatus()
+  }
+
+  async createPairingSession(): Promise<ActivePairingSession> {
+    if (!this.running) {
+      throw new Error('局域网接收器当前已停止，请先开启接收器并选择监听网卡后再生成配对码')
+    }
+    return this.pairing.createSession({
+      serverId: this.cert.serverId,
+      ips: [this.bindAddress],
+      port: this.port,
+      certFingerprint: this.cert.fingerprint,
+      certShortCode: this.cert.shortCode,
+      pcName: hostname()
+    })
+  }
+
+  cancelPairingSession(): void {
+    this.pairing.cancelSession()
+  }
+
+  revokeDevice(deviceId: string): boolean {
+    const removed = this.pairing.revoke(deviceId)
+    if (this.activeDevice?.id === deviceId && this.activeWs) {
+      const ws = this.activeWs
+      this.cleanupSocket(ws, true)
+      try {
+        ws.close(4003, 'DEVICE_REVOKED')
+      } catch {}
+    }
+    if (removed) this.emitStatus()
+    return removed
+  }
+
+  /**
+   * 主动向已连接手机发送电脑端状态更新（如切换麦克风、更改静音开关或 ASR 引擎时）。
+   */
+  pushHelloState(): void {
+    if (!this.activeWs || this.activeWs.readyState !== WebSocket.OPEN) return
+    const state = this.opts.callbacks.getHelloState()
+    this.sendJson(this.activeWs, {
+      type: 'hello',
+      serverId: this.cert.serverId,
+      pcName: hostname(),
+      protocolVersion: PROTOCOL_VERSION,
+      ...state
+    })
+  }
+
+  /**
+   * 将实时字幕同步回传给手机端展示。
+   */
+  sendPartialCaption(sessionId: string, settled: string, tail: string): void {
+    if (!this.activeWs || this.activeWs.readyState !== WebSocket.OPEN) return
+    this.sendJson(this.activeWs, {
+      type: 'caption.partial',
+      sessionId,
+      settled,
+      tail
+    })
+  }
+
+  /**
+   * 电脑端右 Alt 联动遥控手机（仅在已连接且用户启用时生效）。
+   */
+  sendRemoteTrigger(action: 'start' | 'stop' | 'cancel'): boolean {
+    if (!this.activeWs || this.activeWs.readyState !== WebSocket.OPEN) return false
+    this.sendJson(this.activeWs, { type: 'remote.trigger', action })
+    return true
+  }
+
+  getStatus(): LanStatus {
+    const interfaces = listLanNetworkInterfaces()
+    const matched = interfaces.find((x) => x.ip === this.bindAddress)
+    const devices = this.pairing.listPublic(this.activeDevice?.id ?? null, this.activeMode)
+    const connectedDevice = devices.find((d) => d.connected) ?? null
+    const virtualMic: VirtualMicState = this.opts.callbacks.getVirtualMicState?.() ?? {
+      sinkDeviceId: '',
+      sinkLabel: '',
+      pairedInputLabel: '',
+      virtualCableDetected: false,
+      streaming: false,
+      muted: false,
+      bufferMs: 0,
+      underruns: 0,
+      overruns: 0
+    }
+    return {
+      serverId: this.cert.serverId,
+      enabled: this.running,
+      running: this.running,
+      port: this.port,
+      bindAddress: this.bindAddress,
+      bindInterfaceName: matched?.name ?? this.bindAddress,
+      interfaces,
+      ips: this.running ? [this.bindAddress] : [],
+      certFingerprint: this.cert.fingerprint,
+      certShortCode: this.cert.shortCode,
+      connectedDevice,
+      devices,
+      activeSource: this.activeSource,
+      phoneAudioLevel: this.phoneAudioLevel,
+      virtualMic,
+      lastActivity: this.lastActivity,
+      firewallCommand: `netsh advfirewall firewall add rule name="Saydra Link LAN" dir=in action=allow protocol=TCP localport=${this.port} profile=private`,
+      error: this.lastError
+    }
+  }
+
+  // ---------- HTTP 路由（配对与证书核对） ----------
+
+  private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const url = req.url?.split('?')[0] ?? '/'
+    if (req.method === 'GET' && url === '/api/v1/cert-info') {
+      return writeJson(res, 200, {
+        serverId: this.cert.serverId,
+        pcName: hostname(),
+        certFingerprint: this.cert.fingerprint,
+        certShortCode: this.cert.shortCode,
+        protocolVersion: PROTOCOL_VERSION
+      })
+    }
+
+    if (req.method === 'POST' && url === '/api/v1/pair') {
+      try {
+        const body = await readJsonBody(req)
+        const result = this.pairing.verifyAndConsume(String(body.code ?? ''), {
+          deviceName: typeof body.deviceName === 'string' ? body.deviceName : undefined,
+          androidVersion: typeof body.androidVersion === 'string' ? body.androidVersion : undefined,
+          appVersion: typeof body.appVersion === 'string' ? body.appVersion : undefined
+        })
+        if (!result.ok) return writeJson(res, result.status, { error: result.error })
+        this.emitStatus()
+        return writeJson(res, 200, {
+          serverId: this.cert.serverId,
+          deviceId: result.device.id,
+          deviceToken: result.deviceToken,
+          pcName: hostname(),
+          protocolVersion: PROTOCOL_VERSION,
+          certFingerprint: this.cert.fingerprint,
+          audioFormat: {
+            encoding: 'pcm_s16le',
+            sampleRate: TARGET_SAMPLE_RATE,
+            channels: TARGET_CHANNELS,
+            frameMs: TARGET_FRAME_MS
+          }
+        })
+      } catch (err) {
+        return writeJson(res, 400, { error: err instanceof Error ? err.message : '请求解析失败' })
+      }
+    }
+
+    writeJson(res, 404, { error: 'Not Found' })
+  }
+
+  // ---------- WSS 升级鉴权与会话管理 ----------
+
+  private handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, wss: WebSocketServer): void {
+    const url = req.url?.split('?')[0] ?? '/'
+    if (url !== '/ws/v1') {
+      socket.write('HTTP/1.1 404 Not Found\r\n\r\n')
+      socket.destroy()
+      return
+    }
+
+    const auth = String(req.headers.authorization ?? '')
+    const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : ''
+    const deviceId = String(req.headers['x-device-id'] ?? '').trim()
+    const authRes = this.pairing.authenticateDetailed(deviceId, token)
+    if (!authRes.ok) {
+      // 明确区分「电脑主动撤销（403 + X-Saydra-Auth-Reason: revoked）」与「普通 401（如未知设备/凭据失配）」
+      const statusLine = authRes.reason === 'revoked' ? '403 Forbidden' : '401 Unauthorized'
+      socket.write(
+        `HTTP/1.1 ${statusLine}\r\n` +
+          `X-Saydra-Auth-Reason: ${authRes.reason}\r\n` +
+          `X-Saydra-Server-Id: ${this.cert.serverId}\r\n` +
+          `Connection: close\r\n\r\n`
+      )
+      socket.destroy()
+      return
+    }
+
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      this.attachClient(ws, authRes.device)
+    })
+  }
+
+  private attachClient(ws: WebSocket, device: StoredPairedDevice): void {
+    // 同一时间仅保持一个活跃手机连接；新连接替换旧连接（避免同一台手机重连产生双连接）
+    if (this.activeWs && this.activeWs !== ws) {
+      const prev = this.activeWs
+      this.cleanupSocket(prev, true)
+      try {
+        prev.close(4001, 'REPLACED_BY_NEW_CONNECTION')
+      } catch {}
+    }
+
+    this.activeWs = ws
+    this.activeDevice = device
+    this.activeMode = 'mic'
+    this.activeSource = 'idle'
+    this.lastPongAt = Date.now()
+    this.startHeartbeat()
+
+    ws.on('pong', () => {
+      this.lastPongAt = Date.now()
+    })
+    ws.on('message', (data, isBinary) => {
+      this.lastPongAt = Date.now()
+      if (isBinary) this.handleBinaryFrame(Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer))
+      else void this.handleControlMessage(ws, device, String(data))
+    })
+    ws.on('close', () => this.cleanupSocket(ws, false))
+    ws.on('error', () => this.cleanupSocket(ws, false))
+
+    this.pushHelloState()
+    this.emitStatus()
+  }
+
+  private cleanupSocket(ws: WebSocket, replaced: boolean): void {
+    if (this.activeWs !== ws) return
+    this.stopHeartbeat()
+    this.activeWs = null
+    this.activeDevice = null
+    this.phoneAudioLevel = 0
+    this.opts.callbacks.onAudioLevel?.(0)
+
+    if (this.audioSessions.isRecording) {
+      const aborted = this.audioSessions.abort()
+      if (aborted) {
+        this.audioResults.set(aborted.sessionId, {
+          type: 'audio.result',
+          sessionId: aborted.sessionId,
+          purpose: aborted.purpose,
+          status: 'aborted',
+          reason: replaced ? 'connection_replaced' : 'disconnected'
+        })
+        this.lastActivity = {
+          kind: aborted.purpose === 'system_mic' ? 'phone-system-mic' : 'phone-audio',
+          at: Date.now(),
+          preview:
+            aborted.purpose === 'system_mic'
+              ? '连接中断，通用麦克风已静音释放'
+              : '连接中断，已中止录音（未粘贴）',
+          status: 'aborted'
+        }
+        this.opts.callbacks.onAudioAbortDisconnect(aborted.sessionId, aborted.purpose)
+      }
+    }
+    this.activeSource = 'idle'
+    this.emitStatus()
+  }
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat()
+    this.heartbeatTimer = setInterval(() => {
+      const ws = this.activeWs
+      if (!ws) return
+      if (Date.now() - this.lastPongAt > HEARTBEAT_TIMEOUT_MS) {
+        ws.terminate()
+        return
+      }
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.ping()
+        } catch {}
+      }
+    }, HEARTBEAT_INTERVAL_MS)
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer)
+      this.heartbeatTimer = null
+    }
+  }
+
+  // ---------- 二进制音频帧处理 ----------
+
+  private handleBinaryFrame(raw: Buffer): void {
+    const frame = decodeAudioFrame(raw)
+    if (!frame) return
+    const pushed = this.audioSessions.pushFrame(frame)
+    if (!pushed) return
+
+    this.opts.callbacks.onAudioPcm(frame.sessionId, pushed.purpose, pushed.samples, pushed.rms)
+    const now = Date.now()
+    if (now - this.lastLevelEmitAt >= 60) {
+      this.lastLevelEmitAt = now
+      const level = Math.min(1, pushed.rms * 6)
+      this.phoneAudioLevel = level
+      this.opts.callbacks.onAudioLevel?.(level)
+    }
+  }
+
+  // ---------- 控制与文本消息处理 ----------
+
+  private async handleControlMessage(ws: WebSocket, device: StoredPairedDevice, text: string): Promise<void> {
+    let msg: ClientControlMsg
+    try {
+      msg = JSON.parse(text) as ClientControlMsg
+    } catch {
+      return
+    }
+
+    switch (msg.type) {
+      case 'ping':
+        this.sendJson(ws, { type: 'pong', ts: msg.ts ?? Date.now() })
+        return
+
+      case 'mode.state':
+        if (msg.mode === 'mic' || msg.mode === 'system_mic' || msg.mode === 'text') {
+          // 切走模式时若仍有活跃音频会话，服务端也兜底立即清空残余缓冲
+          if (this.audioSessions.isRecording) {
+            const curPurpose = this.audioSessions.currentPurpose
+            const mismatch =
+              (curPurpose === 'dictate' && msg.mode !== 'mic') ||
+              (curPurpose === 'system_mic' && msg.mode !== 'system_mic')
+            if (mismatch) {
+              const aborted = this.audioSessions.abort()
+              if (aborted) {
+                this.opts.callbacks.onAudioCancel(aborted.sessionId, aborted.purpose, 'mode_switch')
+                this.activeSource = 'idle'
+              }
+            }
+          }
+          this.activeMode = msg.mode
+          this.emitStatus()
+        }
+        return
+
+      case 'audio.start':
+        await this.onAudioStart(ws, device, msg)
+        return
+
+      case 'audio.end':
+        await this.onAudioEnd(ws, device, msg)
+        return
+
+      case 'audio.cancel':
+        this.onAudioCancel(ws, msg)
+        return
+
+      case 'text.send':
+        await this.onTextSend(ws, device, msg)
+        return
+    }
+  }
+
+  private async onAudioStart(ws: WebSocket, device: StoredPairedDevice, msg: AudioStartMsg): Promise<void> {
+    if (!msg.sessionId) {
+      return this.sendJson(ws, { type: 'audio.rejected', sessionId: '', reason: '缺少 sessionId' })
+    }
+    if (this.audioResults.has(msg.sessionId) || this.audioProcessing.has(msg.sessionId)) {
+      return this.sendJson(ws, { type: 'audio.rejected', sessionId: msg.sessionId, reason: '重复的录音会话 ID' })
+    }
+    const localStart = this.audioSessions.start(msg)
+    if (!localStart.ok) {
+      return this.sendJson(ws, { type: 'audio.rejected', sessionId: msg.sessionId, reason: localStart.error })
+    }
+    const hostStart = await this.opts.callbacks.onAudioStart(msg, localStart.purpose, device)
+    if (!hostStart.ok) {
+      this.audioSessions.abort(msg.sessionId)
+      return this.sendJson(ws, { type: 'audio.rejected', sessionId: msg.sessionId, reason: hostStart.error })
+    }
+    this.activeSource = localStart.purpose === 'system_mic' ? 'phone-system-mic' : 'phone-audio'
+    this.emitStatus()
+    this.sendJson(ws, {
+      type: 'audio.ack',
+      sessionId: msg.sessionId,
+      purpose: localStart.purpose,
+      status: 'recording'
+    })
+  }
+
+  private async onAudioEnd(ws: WebSocket, device: StoredPairedDevice, msg: AudioEndMsg): Promise<void> {
+    const sid = msg.sessionId
+    if (!sid) return
+
+    // 幂等校验 1：已落定终态的 sessionId 绝不重复识别或重复粘贴，直接重发回执
+    const cached = this.audioResults.get(sid)
+    if (cached) {
+      this.sendJson(ws, cached)
+      return
+    }
+    // 幂等校验 2：正在识别中的重复 audio.end 直接等待同一 Promise
+    const inFlight = this.audioProcessing.get(sid)
+    if (inFlight) {
+      const res = await inFlight
+      if (ws.readyState === WebSocket.OPEN) this.sendJson(ws, res)
+      return
+    }
+
+    const finished = this.audioSessions.finish(sid, msg.refine)
+    this.phoneAudioLevel = 0
+    this.opts.callbacks.onAudioLevel?.(0)
+    if (!finished) {
+      const fallback: AudioResultPayload = {
+        type: 'audio.result',
+        sessionId: sid,
+        status: 'cancelled',
+        reason: 'unknown_or_inactive_session'
+      }
+      this.audioResults.set(sid, fallback)
+      this.sendJson(ws, fallback)
+      return
+    }
+
+    const promise = this.opts.callbacks
+      .onAudioEnd(finished, device)
+      .catch(
+        (err): AudioResultPayload => ({
+          type: 'audio.result',
+          sessionId: sid,
+          status: 'error',
+          reason: err instanceof Error ? err.message : String(err)
+        })
+      )
+      .then((res) => {
+        this.audioResults.set(sid, res)
+        this.audioProcessing.delete(sid)
+        this.activeSource = 'idle'
+        this.lastActivity = {
+          kind: finished.purpose === 'system_mic' ? 'phone-system-mic' : 'phone-audio',
+          at: Date.now(),
+          preview:
+            finished.purpose === 'system_mic'
+              ? `通用麦克风已停止（${Math.round(finished.recordMs / 1000)}s，已恢复静音）`
+              : (res.text ?? res.reason ?? res.status).slice(0, 60),
+          status: res.status
+        }
+        this.emitStatus()
+        return res
+      })
+
+    this.audioProcessing.set(sid, promise)
+    const result = await promise
+    if (ws.readyState === WebSocket.OPEN) this.sendJson(ws, result)
+  }
+
+  private onAudioCancel(ws: WebSocket, msg: AudioCancelMsg): void {
+    const sid = msg.sessionId
+    const aborted = this.audioSessions.abort(sid)
+    this.phoneAudioLevel = 0
+    this.opts.callbacks.onAudioLevel?.(0)
+    this.activeSource = 'idle'
+    if (sid) {
+      const purpose = aborted?.purpose ?? 'dictate'
+      const res: AudioResultPayload = {
+        type: 'audio.result',
+        sessionId: sid,
+        purpose,
+        status: 'cancelled',
+        reason: msg.reason ?? 'user_cancel'
+      }
+      this.audioResults.set(sid, res)
+      if (aborted) {
+        this.lastActivity = {
+          kind: purpose === 'system_mic' ? 'phone-system-mic' : 'phone-audio',
+          at: Date.now(),
+          preview: purpose === 'system_mic' ? '已停止通用麦克风并清空缓冲' : '已取消手机录音（未粘贴）',
+          status: 'cancelled'
+        }
+        this.opts.callbacks.onAudioCancel(sid, purpose, msg.reason ?? 'user_cancel')
+      }
+      this.sendJson(ws, res)
+    }
+    this.emitStatus()
+  }
+
+  private async onTextSend(ws: WebSocket, device: StoredPairedDevice, msg: TextSendMsg): Promise<void> {
+    const msgId = String(msg.msgId ?? '').trim()
+    if (!msgId) {
+      return this.sendJson(ws, { type: 'text.ack', msgId: '', status: 'rejected', reason: '缺少 msgId' })
+    }
+    // 幂等校验 1：已处理过的 msgId 直接回放原 ack，绝不重复粘贴
+    const cached = this.textResults.get(msgId)
+    if (cached) {
+      this.sendJson(ws, cached)
+      return
+    }
+    // 幂等校验 2：处理中的同一 msgId 复用同一 Promise
+    const inFlight = this.textProcessing.get(msgId)
+    if (inFlight) {
+      const ack = await inFlight
+      if (ws.readyState === WebSocket.OPEN) this.sendJson(ws, ack)
+      return
+    }
+
+    if (typeof msg.text !== 'string' || !msg.text.length) {
+      const ack: TextAckPayload = { type: 'text.ack', msgId, status: 'rejected', reason: '文本为空' }
+      this.textResults.set(msgId, ack)
+      this.sendJson(ws, ack)
+      return
+    }
+
+    this.activeSource = 'phone-text'
+    this.emitStatus()
+
+    const promise = this.opts.callbacks
+      .onTextSend(msg, device)
+      .catch(
+        (err): TextAckPayload => ({
+          type: 'text.ack',
+          msgId,
+          status: 'error',
+          reason: err instanceof Error ? err.message : String(err)
+        })
+      )
+      .then((ack) => {
+        if (ack.status === 'pasted' || ack.status === 'manual_copy') {
+          this.textResults.set(msgId, ack)
+        }
+        this.textProcessing.delete(msgId)
+        this.activeSource = 'idle'
+        this.lastActivity = {
+          kind: 'phone-text',
+          at: Date.now(),
+          preview: msg.text.replace(/\s+/g, ' ').slice(0, 60),
+          status: ack.status === 'pasted' ? 'pasted' : ack.status === 'manual_copy' ? 'manual_copy' : 'error'
+        }
+        this.emitStatus()
+        return ack
+      })
+
+    this.textProcessing.set(msgId, promise)
+    const ack = await promise
+    if (ws.readyState === WebSocket.OPEN) this.sendJson(ws, ack)
+  }
+
+  private sendJson(ws: WebSocket, payload: unknown): void {
+    if (ws.readyState !== WebSocket.OPEN) return
+    try {
+      ws.send(JSON.stringify(payload))
+    } catch {}
+  }
+
+  private emitStatus(): void {
+    this.opts.callbacks.onStatusChanged?.(this.getStatus())
+  }
+}

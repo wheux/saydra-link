@@ -1,0 +1,41 @@
+# 操作系统与编辑器
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Windows Desktop (Electron) 构建与本地数据
+desktop/node_modules/
+desktop/out/
+desktop/output/
+desktop/data/models/
+desktop/release/
+*.log
+
+# Android 构建缓存与本机路径（保留 gradle/wrapper 与 gradle.lockfile）
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/*.iml
+android/.cxx/
+
+# 二进制成品与大文件（应通过 GitHub Releases 分发，不进源码库）
+*.apk
+*.aab
+*.exe
+*.msi
+*.dmg
+*.zip
+*.7z
+*.onnx
+
+# 本地运行数据、证书、配对表与隐私配置（绝不上传）
+**/data/
+**/lan-cert.json
+**/lan-devices.json
+**/saydra-link.db*
+**/saydra.db*
+**/portable.flag
+.env
+.env.*

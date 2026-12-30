@@ -1,0 +1,3 @@
+<resources>
+    <style name="Theme.SaydraLink" parent="android:Theme.Material.Light.NoActionBar" />
+</resources>
