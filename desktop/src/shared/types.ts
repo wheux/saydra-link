@@ -144,6 +144,7 @@ export interface PublicSettings {
   vmicSinkDeviceId: string
   vmicSinkLabel: string
   vmicMuted: boolean
+  clipboardSyncEnabled: boolean
 }
 
 export interface SettingsInput {
@@ -181,6 +182,7 @@ export interface SettingsInput {
   vmicSinkDeviceId?: string
   vmicSinkLabel?: string
   vmicMuted?: boolean
+  clipboardSyncEnabled?: boolean
 }
 
 // What the bar must capture besides the webm: 16 kHz PCM for the local engine

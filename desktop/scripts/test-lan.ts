@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import dgram from 'node:dgram'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import https from 'node:https'
 import type { TLSSocket } from 'node:tls'
 import { tmpdir } from 'node:os'
@@ -554,7 +554,198 @@ async function run() {
       `[13] 本机 SenseVoice 模型加载与解码校验通过（加载+解码耗时 ${Math.round(performance.now() - t0)}ms，静音输出=${JSON.stringify(decoded)}）`
     )
 
-    console.log('ALL LAN & FOCUS & LOCAL-ASR TESTS PASSED')
+    // 14. 二维码 DataURL 与 hub.html CSP 回归检查（确保 img-src 允许 data: 不会拦截二维码）
+    const hubHtml = readFileSync(join(process.cwd(), 'src', 'renderer', 'hub.html'), 'utf8')
+    assert.ok(/img-src[^;"]*data:/i.test(hubHtml), 'hub.html CSP 必须允许 img-src data: 否则二维码无法显示')
+    const qrPair = await server.createPairingSession()
+    assert.ok(qrPair.qrDataUrl.startsWith('data:image/png;base64,'), '配对二维码必须生成有效 PNG DataURL')
+    console.log('[14] 二维码 DataURL 与 hub.html CSP (img-src data:) 回归校验通过')
+
+    // 15. 剪贴板与文件双向互传（重新配对一台测试手机，验证 4 大验收场景底层全链路）
+    {
+    const activePort = server.serverPort
+    const pair2 = await httpsJson(activePort, 'POST', '/api/v1/pair', fp, {
+      code: qrPair.code,
+      deviceName: 'Transfer Test Phone',
+      androidVersion: '14'
+    })
+    assert.equal(pair2.status, 200)
+    const dev2Id = pair2.json.deviceId as string
+    const dev2Token = pair2.json.deviceToken as string
+    const wsT = await connectWs(activePort, dev2Id, dev2Token)
+    const wsTQueue: any[] = []
+    wsT.on('message', (d) => wsTQueue.push(JSON.parse(String(d))))
+    const waitWsT = async (pred: (m: any) => boolean, ms = 3000) => {
+      const start = Date.now()
+      while (Date.now() - start < ms) {
+        const idx = wsTQueue.findIndex(pred)
+        if (idx >= 0) return wsTQueue.splice(idx, 1)[0]
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      throw new Error('等待 wsT 消息超时')
+    }
+    const hello2 = await waitWsT((m) => m.type === 'hello')
+    assert.equal(hello2.transferSupported, true)
+
+    // 15.1 电脑 → 手机：剪贴板文字同步
+    const clipText = '电脑复制文字验收：测试公式 X² + y = -5\n第二行'
+    server.setClipboardSyncEnabled(true)
+    const pcTextItem = server.sendTransferTextToPhone(clipText, 'clipboard')
+    const phoneRecvText = await waitWsT((m) => m.type === 'transfer.item' && m.item?.id === pcTextItem.id)
+    assert.equal(phoneRecvText.item.text, clipText)
+    assert.equal(phoneRecvText.item.kind, 'text')
+
+    // 15.2 手机 → 电脑：从剪贴板发送文字 + 幂等防重
+    const phoneClipId = randomUUID()
+    wsT.send(JSON.stringify({ type: 'transfer.text', id: phoneClipId, text: '手机复制文字验收 ABC 123', source: 'clipboard' }))
+    const tAck1 = await waitWsT((m) => m.type === 'transfer.ack' && m.id === phoneClipId)
+    assert.equal(tAck1.status, 'done')
+    assert.equal(tAck1.duplicate, false)
+    wsT.send(JSON.stringify({ type: 'transfer.text', id: phoneClipId, text: '手机复制文字验收 ABC 123', source: 'clipboard' }))
+    const tAck2 = await waitWsT((m) => m.type === 'transfer.ack' && m.id === phoneClipId)
+    assert.equal(tAck2.duplicate, true)
+    assert.equal(server.getTransferState().items.filter((x) => x.id === phoneClipId).length, 1)
+    console.log('[15] 电脑⇄手机剪贴板文字双向互传与幂等防重校验通过')
+
+    // 16. 电脑截图 PNG 推送与受保护流式下载（未配对/错误 Token 必须 401 拒绝）
+    const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0x02, 0x03])
+    const shotItem = server.sendTransferClipboardImageToPhone(fakePng, 'data:image/jpeg;base64,/9j/')
+    const phoneRecvShot = await waitWsT((m) => m.type === 'transfer.item' && m.item?.id === shotItem.id)
+    assert.equal(phoneRecvShot.item.kind, 'image')
+    assert.ok(String(phoneRecvShot.item.downloadPath).includes(shotItem.id))
+
+    const httpsRaw = (
+      method: 'GET' | 'POST',
+      reqPath: string,
+      headers: Record<string, string | number>,
+      body?: Buffer
+    ): Promise<{ status: number; body: Buffer }> =>
+      new Promise((resolve, reject) => {
+        const req = https.request(
+          { hostname: '127.0.0.1', port: activePort, path: reqPath, method, rejectUnauthorized: false, headers },
+          (res) => {
+            const chunks: Buffer[] = []
+            res.on('data', (c: Buffer) => chunks.push(c))
+            res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks) }))
+          }
+        )
+        req.on('error', reject)
+        if (body) req.write(body)
+        req.end()
+      })
+
+    const unauthDl = await httpsRaw('GET', phoneRecvShot.item.downloadPath, {})
+    assert.equal(unauthDl.status, 401, '未配对设备不得下载电脑截图或文件')
+
+    const authedDl = await httpsRaw('GET', phoneRecvShot.item.downloadPath, {
+      Authorization: `Bearer ${dev2Token}`,
+      'X-Device-Id': dev2Id
+    })
+    assert.equal(authedDl.status, 200)
+    assert.ok(authedDl.body.equals(fakePng), '下载的截图二进制内容必须逐字节一致')
+    console.log('[16] 电脑截图流式下载与未配对 401 鉴权隔离校验通过')
+
+    // 17. PDF & ZIP 双向文件传输 + 同名文件不覆盖 + 失败后重试
+    const srcPdf = join(dataDir, 'source-report.pdf')
+    const pdfBytes = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\nSaydraLink双向PDF测试内容\n%%EOF\n', 'utf8')
+    writeFileSync(srcPdf, pdfBytes)
+
+    // 17.1 电脑 → 手机发送 PDF，随后验证重试
+    const pcPdfItem = server.sendTransferFileToPhone(srcPdf)
+    const offer1 = await waitWsT((m) => m.type === 'transfer.item' && m.item?.id === pcPdfItem.id)
+    assert.equal(offer1.item.fileName, 'source-report.pdf')
+    assert.equal(offer1.item.mimeType, 'application/pdf')
+    // 模拟手机端下载失败回传 error，再点重试恢复
+    wsT.send(JSON.stringify({ type: 'transfer.progress', id: pcPdfItem.id, status: 'error', error: '模拟网络波动' }))
+    await new Promise((r) => setTimeout(r, 80))
+    assert.equal(server.getTransferItem(pcPdfItem.id)?.status, 'error')
+    server.retryTransferItem(pcPdfItem.id)
+    const offerRetry = await waitWsT((m) => m.type === 'transfer.item' && m.item?.id === pcPdfItem.id)
+    const dlPdf = await httpsRaw('GET', offerRetry.item.downloadPath, {
+      Authorization: `Bearer ${dev2Token}`,
+      'X-Device-Id': dev2Id
+    })
+    assert.equal(dlPdf.status, 200)
+    assert.ok(dlPdf.body.equals(pdfBytes))
+
+    // 17.2 手机 → 电脑连续上传两次同名 PDF + 一次 ZIP，验证不覆盖且二进制完整
+    const unauthUp = await httpsRaw(
+      'POST',
+      '/api/v1/transfer/upload',
+      { 'X-Transfer-Id': randomUUID(), 'X-File-Name': 'unauth.pdf', 'Content-Length': pdfBytes.length },
+      pdfBytes
+    )
+    assert.equal(unauthUp.status, 401, '未配对设备不得上传文件到电脑')
+
+    const up1 = await httpsRaw(
+      'POST',
+      '/api/v1/transfer/upload',
+      {
+        Authorization: `Bearer ${dev2Token}`,
+        'X-Device-Id': dev2Id,
+        'X-Transfer-Id': randomUUID(),
+        'X-File-Name': encodeURIComponent('合同.pdf'),
+        'X-Mime-Type': 'application/pdf',
+        'X-File-Size': pdfBytes.length,
+        'X-Transfer-Kind': 'file',
+        'X-Transfer-Source': 'share',
+        'Content-Length': pdfBytes.length
+      },
+      pdfBytes
+    )
+    assert.equal(up1.status, 200)
+    const up1Json = JSON.parse(up1.body.toString('utf8'))
+    assert.equal(up1Json.fileName, '合同.pdf')
+
+    const pdfBytes2 = Buffer.from('%PDF-1.4\n第二份同名PDF绝不能覆盖第一份\n%%EOF\n', 'utf8')
+    const up2 = await httpsRaw(
+      'POST',
+      '/api/v1/transfer/upload',
+      {
+        Authorization: `Bearer ${dev2Token}`,
+        'X-Device-Id': dev2Id,
+        'X-Transfer-Id': randomUUID(),
+        'X-File-Name': encodeURIComponent('合同.pdf'),
+        'X-Mime-Type': 'application/pdf',
+        'X-File-Size': pdfBytes2.length,
+        'X-Transfer-Kind': 'file',
+        'Content-Length': pdfBytes2.length
+      },
+      pdfBytes2
+    )
+    assert.equal(up2.status, 200)
+    const up2Json = JSON.parse(up2.body.toString('utf8'))
+    assert.equal(up2Json.fileName, '合同 (1).pdf', '同名 PDF 必须自动编号绝不覆盖原文件')
+
+    // 验证两份文件磁盘内容各自完整
+    const recvDir = server.getTransferReceiveDir()
+    assert.ok(readFileSync(join(recvDir, '合同.pdf')).equals(pdfBytes))
+    assert.ok(readFileSync(join(recvDir, '合同 (1).pdf')).equals(pdfBytes2))
+
+    // 验证 ZIP 上传
+    const zipBytes = Buffer.from([0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    const upZip = await httpsRaw(
+      'POST',
+      '/api/v1/transfer/upload',
+      {
+        Authorization: `Bearer ${dev2Token}`,
+        'X-Device-Id': dev2Id,
+        'X-Transfer-Id': randomUUID(),
+        'X-File-Name': encodeURIComponent('archive.zip'),
+        'X-Mime-Type': 'application/zip',
+        'X-File-Size': zipBytes.length,
+        'X-Transfer-Kind': 'file',
+        'Content-Length': zipBytes.length
+      },
+      zipBytes
+    )
+    assert.equal(upZip.status, 200)
+    assert.ok(readFileSync(join(recvDir, 'archive.zip')).equals(zipBytes))
+    wsT.close()
+    console.log('[17] PDF/ZIP 双向流式互传、同名文件不覆盖与失败重试校验全部通过')
+    }
+
+    console.log('ALL LAN & FOCUS & LOCAL-ASR & TRANSFER TESTS PASSED')
   } finally {
     await server.stop()
     rmSync(dataDir, { recursive: true, force: true })

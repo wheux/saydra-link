@@ -1,6 +1,7 @@
 import {
   app,
   clipboard,
+  dialog,
   ipcMain,
   Menu,
   nativeImage,
@@ -44,12 +45,16 @@ import {
 import {
   LAN_IPC,
   PHONE_MIC_ID,
+  TRANSFER_IPC,
   type RefineMode,
+  type TransferItem,
   type VirtualAudioDeviceInfo,
   type VirtualMicState
 } from '../shared/lan-types'
 import { verifyTargetFocus } from './focus-guard'
+import { buildImageThumbnailDataUrl, PcClipboardWatcher } from './lan/clipboard-watcher'
 import { LanBridgeServer } from './lan/server'
+import { isImageMimeOrName } from './lan/transfer-store'
 import { encodeWav16kMono, type AudioResultPayload, type TextAckPayload } from './lan/protocol'
 import type { FinishedPhoneAudio } from './lan/phone-source'
 import { localAsrFailed, preloadLocalAsr, transcribeLocal } from './asr'
@@ -72,7 +77,7 @@ import { getFocusContext } from './context'
 import { checkKey, LONG_TEXT_CHARS, transcribe } from './groq'
 import { createDictationKeyMachine, type DictationKeyHandlers } from './hotkey'
 import { diagnostics, notifyHub, registerHubIpc } from './hub'
-import { checkForUpdates, getUpdateState, installUpdate, startUpdater } from './updater'
+import { checkForUpdates, getUpdateState, installUpdate, notifyUpdaterActivityIdle, startUpdater } from './updater'
 import { bundledNotes } from './bundled-notes'
 import { perfLine, type PerfValue } from './diagnostics'
 import { runHubShots } from './hub-shots'
@@ -99,6 +104,7 @@ import {
   getBailianModel,
   getBailianVocab,
   getCloudRefineEnabled,
+  getClipboardSyncEnabled,
   getHistoryRetention,
   getInteractionSounds,
   getLanBindAddress,
@@ -120,6 +126,7 @@ import {
   getAutoUpdate,
   getLastRunVersion,
   setBailianVocab,
+  setClipboardSyncEnabled,
   setLanBindAddress,
   setLanEnabled,
   setLastRunVersion,
@@ -248,6 +255,25 @@ let bailianStream: BailianStream | null = null // real-time DashScope WebSocket 
 let mutedByUs = false
 let lastLearned: Learned = { words: [], heard: [] }
 let lanServer: LanBridgeServer | null = null
+let clipboardWatcher: PcClipboardWatcher | null = null
+
+function defaultTransferReceiveDir(): string {
+  try {
+    return join(app.getPath('downloads'), 'SaydraLink')
+  } catch {
+    return join(app.getPath('userData'), 'transfers', 'received')
+  }
+}
+
+function buildFilePreviewIfImage(filePath: string): string | undefined {
+  if (!isImageMimeOrName('', filePath)) return undefined
+  try {
+    const img = nativeImage.createFromPath(filePath)
+    return buildImageThumbnailDataUrl(img)
+  } catch {
+    return undefined
+  }
+}
 let activeInputSource: BarInputSource = 'local'
 let phoneSessionId: string | null = null
 let phoneTargetFocus: FocusInfo | null = null
@@ -294,6 +320,7 @@ function stopSystemMicOutput(): void {
   if (wasStreaming) {
     bar?.webContents.send(LAN_IPC.vmicStop)
     broadcastLanStatus()
+    notifyUpdaterActivityIdle()
   }
 }
 
@@ -342,6 +369,7 @@ function setView(next: BarView): void {
   view = next
   bar.webContents.send(IPC.setView, next)
   if (next.kind === 'done') announceUpdateSoon()
+  if (next.kind === 'idle') notifyUpdaterActivityIdle()
 }
 
 function showAlert(alert: Omit<BarAlert, 'id'> & { id?: string }): void {
@@ -1392,7 +1420,8 @@ function onBarAction(action: BarActionName): void {
     case 'copy-last':
       return void clipboard.writeText(missedText)
     case 'install-update':
-      return installUpdate()
+      void installUpdate()
+      return
     case 'show-update':
       return openHub('about')
     case 'open-permissions':
@@ -1560,6 +1589,98 @@ function wireIpc(): void {
   })
   ipcMain.handle(LAN_IPC.cancelPairing, () => lanServer?.cancelPairingSession())
   ipcMain.handle(LAN_IPC.revokeDevice, (_e, deviceId: string) => lanServer?.revokeDevice(deviceId) ?? false)
+  // 剪贴板与文件双向互传 IPC
+  ipcMain.handle(TRANSFER_IPC.getState, () => lanServer?.getTransferState() ?? null)
+  ipcMain.handle(TRANSFER_IPC.setClipboardSync, (_e, enabled: boolean) => {
+    const next = Boolean(enabled)
+    setClipboardSyncEnabled(next)
+    clipboardWatcher?.setEnabled(next)
+    const st = lanServer?.setClipboardSyncEnabled(next) ?? null
+    notifyHub('transfer')
+    return st
+  })
+  ipcMain.handle(TRANSFER_IPC.sendText, (_e, text: string) => {
+    if (!lanServer) throw new Error('局域网服务尚未初始化')
+    const clean = String(text ?? '')
+    if (!clean.trim()) throw new Error('发送内容不能为空')
+    return lanServer.sendTransferTextToPhone(clean, 'manual')
+  })
+  ipcMain.handle(TRANSFER_IPC.sendFiles, (_e, filePaths: string[]) => {
+    if (!lanServer) throw new Error('局域网服务尚未初始化')
+    const items: TransferItem[] = []
+    for (const p of Array.isArray(filePaths) ? filePaths : []) {
+      if (!p || typeof p !== 'string') continue
+      const preview = buildFilePreviewIfImage(p)
+      items.push(lanServer.sendTransferFileToPhone(p, preview))
+    }
+    return items
+  })
+  ipcMain.handle(TRANSFER_IPC.pickAndSendFiles, async () => {
+    if (!lanServer) throw new Error('局域网服务尚未初始化')
+    const win = getHub()
+    const opts = {
+      title: '选择要发送到手机的文件',
+      properties: ['openFile' as const, 'multiSelections' as const],
+      filters: [
+        { name: '常用互传文件（图片 / PDF / ZIP）', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'pdf', 'zip', '7z', 'rar', 'txt', 'md', 'docx', 'xlsx', 'pptx'] },
+        { name: '所有文件', extensions: ['*'] }
+      ]
+    }
+    const res = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts)
+    if (res.canceled || !res.filePaths.length) return []
+    const items: TransferItem[] = []
+    for (const p of res.filePaths) {
+      const preview = buildFilePreviewIfImage(p)
+      items.push(lanServer.sendTransferFileToPhone(p, preview))
+    }
+    return items
+  })
+  ipcMain.handle(TRANSFER_IPC.retryItem, (_e, id: string) => {
+    if (!lanServer) throw new Error('局域网服务尚未初始化')
+    return lanServer.retryTransferItem(id)
+  })
+  ipcMain.handle(TRANSFER_IPC.deleteItem, (_e, id: string) => lanServer?.deleteTransferItem(id) ?? false)
+  ipcMain.handle(TRANSFER_IPC.clearItems, () => lanServer?.clearTransferHistory())
+  ipcMain.handle(TRANSFER_IPC.copyItemText, (_e, text: string) => {
+    const t = String(text ?? '')
+    clipboardWatcher?.suppressText(t)
+    clipboard.writeText(t)
+  })
+  ipcMain.handle(TRANSFER_IPC.openFile, async (_e, id: string) => {
+    const item = lanServer?.getTransferItem(id)
+    if (!item?.localPath || !existsSync(item.localPath)) return { ok: false, message: '文件不存在或已移动' }
+    const err = await shell.openPath(item.localPath)
+    return err ? { ok: false, message: err } : { ok: true, message: '已打开文件' }
+  })
+  ipcMain.handle(TRANSFER_IPC.revealFile, (_e, id: string) => {
+    const item = lanServer?.getTransferItem(id)
+    if (!item?.localPath || !existsSync(item.localPath)) return { ok: false, message: '文件不存在或已移动' }
+    shell.showItemInFolder(item.localPath)
+    return { ok: true, message: '已在文件夹中定位' }
+  })
+  ipcMain.handle(TRANSFER_IPC.openReceiveDir, async () => {
+    const dir = lanServer?.getTransferReceiveDir() ?? defaultTransferReceiveDir()
+    await mkdir(dir, { recursive: true })
+    await shell.openPath(dir)
+  })
+  ipcMain.handle(TRANSFER_IPC.readImagePreview, async (_e, id: string) => {
+    const item = lanServer?.getTransferItem(id)
+    if (!item?.localPath || !existsSync(item.localPath)) return item?.previewDataUrl ?? null
+    try {
+      const img = nativeImage.createFromPath(item.localPath)
+      if (img.isEmpty()) return item.previewDataUrl ?? null
+      const { width, height } = img.getSize()
+      const maxEdge = 1600
+      const scale = Math.min(1, maxEdge / Math.max(width || 1, height || 1))
+      const resized =
+        scale < 1
+          ? img.resize({ width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) })
+          : img
+      return `data:image/png;base64,${resized.toPNG().toString('base64')}`
+    } catch {
+      return item.previewDataUrl ?? null
+    }
+  })
   // 电脑通用麦克风（虚拟音频端点输出）IPC
   ipcMain.handle(LAN_IPC.vmicSetSink, (_e, deviceId: string, label: string) => {
     setVmicSink(deviceId, label)
@@ -2052,6 +2173,8 @@ function startLanBridge(): void {
 
   lanServer = new LanBridgeServer({
     dataDir: app.getPath('userData'),
+    transferReceiveDir: defaultTransferReceiveDir(),
+    clipboardSyncEnabled: getClipboardSyncEnabled(),
     host: getLanBindAddress() || undefined,
     codec,
     callbacks: {
@@ -2477,13 +2600,41 @@ function startLanBridge(): void {
       onStatusChanged: (status) => {
         getHub()?.webContents.send(LAN_IPC.statusChanged, status)
         bar?.webContents.send(LAN_IPC.statusChanged, status)
+        if (status.activeSource === 'idle' && !status.virtualMic.streaming) notifyUpdaterActivityIdle()
       },
       onAudioLevel: (level) => {
         getHub()?.webContents.send(LAN_IPC.audioLevel, level)
         bar?.webContents.send(LAN_IPC.audioLevel, level)
+      },
+      onTransferStateChanged: (state) => {
+        getHub()?.webContents.send(TRANSFER_IPC.stateChanged, state)
+        if (state.activeCount === 0) notifyUpdaterActivityIdle()
+      },
+      onTransferReceived: (item) => {
+        // 收到手机发来的文字时记录防回环哈希；不强行抢占系统剪贴板，留给用户一键复制
+        if (item.kind === 'text' && item.text) {
+          clipboardWatcher?.suppressText(item.text)
+        }
+        notifyHub('transfer')
       }
     }
   })
+
+  clipboardWatcher = new PcClipboardWatcher({
+    canSync: () => Boolean(lanServer?.isRunning && lanServer?.isPhoneConnected),
+    isSuppressed: () => isClipboardBusy(),
+    onTextCopied: (text) => {
+      try {
+        lanServer?.sendTransferTextToPhone(text, 'clipboard')
+      } catch {}
+    },
+    onImageCopied: (pngBuffer, previewDataUrl) => {
+      try {
+        lanServer?.sendTransferClipboardImageToPhone(pngBuffer, previewDataUrl)
+      } catch {}
+    }
+  })
+  clipboardWatcher.setEnabled(getClipboardSyncEnabled())
 
   // 默认关闭局域网接收器；仅当用户主动开启（lanEnabled=true）时才在选定的单个本地接口上启动监听。
   if (getLanEnabled()) {
@@ -2504,6 +2655,8 @@ app.on('before-quit', (e) => {
   e.preventDefault() // give speakers, LAN server and clipboard back before leaving
   quitCleanupDone = true
   const tasks: Promise<unknown>[] = []
+  clipboardWatcher?.stop()
+  clipboardWatcher = null
   if (lanServer) {
     const srv = lanServer
     lanServer = null
@@ -2544,7 +2697,25 @@ app.whenReady().then(() => {
   if (ALERT_SHOTS) return void runAlertShots(ALERT_SHOTS).catch((err) => (console.error(err), app.exit(1)))
   if (!SELFTEST_WAV) announceUpdated()
   initAutoLearn({ onLearned, log: (line) => appendLog('learn.log', line) })
-  if (!SELFTEST_WAV) startUpdater({ enabled: getAutoUpdate, onChange: onUpdateState, log: (line) => appendLog('update.log', line) })
+  if (!SELFTEST_WAV) {
+    startUpdater({
+      enabled: getAutoUpdate,
+      onChange: onUpdateState,
+      log: (line) => appendLog('update.log', line),
+      getBusyReason: () => {
+        if (busy || keys.phase !== 'idle' || phoneSessionId || lanServer?.isPhoneRecording) {
+          return '当前正在语音录音/识别'
+        }
+        if (virtualMicState.streaming) {
+          return '当前正在使用电脑通用麦克风'
+        }
+        if (lanServer?.hasActiveTransfers) {
+          return '当前正在传输文件'
+        }
+        return null
+      }
+    })
+  }
 
   if (SELFTEST_WAV) {
     const seconds = Number(process.env.REA_SELFTEST_SECONDS) || 6

@@ -17,6 +17,7 @@ android/.gradle/
 android/build/
 android/app/build/
 android/local.properties
+android/keystore.properties
 android/*.iml
 android/.cxx/
 
@@ -31,11 +32,14 @@ android/.cxx/
 *.onnx
 
 # 本地运行数据、证书、配对表与隐私配置（绝不上传）
-**/data/
+/data/
+/desktop/data/
 **/lan-cert.json
 **/lan-devices.json
+**/lan-transfers.json
 **/saydra-link.db*
 **/saydra.db*
 **/portable.flag
+*.slbackup.json
 .env
 .env.*

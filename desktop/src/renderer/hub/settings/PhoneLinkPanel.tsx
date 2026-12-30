@@ -26,6 +26,7 @@ export function PhoneLinkPanel({
   const [status, setStatus] = useState<LanStatus | null>(null)
   const [level, setLevel] = useState(0)
   const [pairing, setPairing] = useState<ActivePairingSession | null>(null)
+  const [pairBaselineCount, setPairBaselineCount] = useState<number | null>(null)
   const [now, setNow] = useState(Date.now())
   const [busyToggle, setBusyToggle] = useState(false)
   const [busyBind, setBusyBind] = useState(false)
@@ -56,10 +57,21 @@ export function PhoneLinkPanel({
     void refreshAudioEndpoints()
     window.rea.onLanStatus((s) => {
       setStatus(s)
-      if (!s.running || s.connectedDevice) setPairing(null)
+      if (!s.running) {
+        setPairing(null)
+        setPairBaselineCount(null)
+      }
     })
     window.rea.onLanAudioLevel(setLevel)
   }, [])
+
+  // 仅当新设备实际完成配对（设备数量增加）时才自动收起二维码，避免已连着旧手机时点「配对新手机」被立即关掉
+  useEffect(() => {
+    if (pairing && pairBaselineCount !== null && status && status.devices.length > pairBaselineCount) {
+      setPairing(null)
+      setPairBaselineCount(null)
+    }
+  }, [pairing, pairBaselineCount, status])
 
   useEffect(() => {
     if (!pairing) return
@@ -113,7 +125,9 @@ export function PhoneLinkPanel({
     setBusyPair(true)
     setErr('')
     try {
+      const baseCount = status?.devices.length ?? 0
       const session = await window.rea.lanCreatePairing()
+      setPairBaselineCount(baseCount)
       setPairing(session)
       setNow(Date.now())
     } catch (e) {
@@ -125,6 +139,7 @@ export function PhoneLinkPanel({
 
   const cancelPairing = async () => {
     setPairing(null)
+    setPairBaselineCount(null)
     await window.rea.lanCancelPairing()
   }
 
@@ -347,11 +362,14 @@ export function PhoneLinkPanel({
               ))}
             </select>
           </label>
-          <Switch
-            label="通用麦静音"
-            checked={Boolean(vmic?.muted)}
-            onChange={(v) => void toggleVmicMute(v)}
-          />
+          <label class="vmic-mute-toggle">
+            <span>{vmic?.muted ? '已静音' : '静音'}</span>
+            <Switch
+              label="通用麦静音"
+              checked={Boolean(vmic?.muted)}
+              onChange={(v) => void toggleVmicMute(v)}
+            />
+          </label>
         </div>
 
         <div class="vmic-endpoints">

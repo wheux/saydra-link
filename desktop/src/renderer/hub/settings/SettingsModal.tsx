@@ -738,7 +738,7 @@ function ModelsPage({ s, save }: { s: PublicSettings; save: Save }) {
   )
 }
 
-const RELEASES_URL = 'https://github.com/PPory/saydra/releases/latest'
+const RELEASES_URL = 'https://github.com/wheux/saydra-link/releases/latest'
 
 export const hasUpdate = (u: UpdateState) => u.kind === 'ready' || u.kind === 'available'
 
@@ -746,11 +746,17 @@ export const hasUpdate = (u: UpdateState) => u.kind === 'ready' || u.kind === 'a
 function UpdateRow({ version, update }: { version: string; update: UpdateState }) {
   const status: Record<UpdateState['kind'], string> = {
     idle: '',
-    checking: '正在检查更新…',
+    checking: '正在检查 Saydra Link 新版本…',
     latest: '已是最新版本',
-    available: `新版本 ${'version' in update ? update.version : ''} 可以下载了`,
+    available:
+      update.kind === 'available' && update.portable
+        ? `发现新版本 ${update.version}（便携模式请前往发布页下载覆盖）`
+        : `新版本 ${'version' in update ? update.version : ''} 可以下载了`,
     downloading: `正在下载新版本 ${'version' in update ? update.version : ''}（${update.kind === 'downloading' ? update.percent : 0}%）`,
-    ready: `新版本 ${'version' in update ? update.version : ''} 已就绪，重启即可更新`,
+    ready:
+      update.kind === 'ready' && update.deferredReason
+        ? `新版本 ${update.version} 已就绪 · ${update.deferredReason}`
+        : `新版本 ${'version' in update ? update.version : ''} 已就绪，重启即可更新（保持当前安装目录与数据）`,
     installing: `正在更新到 ${'version' in update ? update.version : ''}，安装完会自动重新打开`,
     error: update.kind === 'error' ? update.message : ''
   }

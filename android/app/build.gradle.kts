@@ -1,7 +1,17 @@
+import java.io.File
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+val keystorePropsFile = rootProject.file("keystore.properties")
+val keystoreProps = Properties().apply {
+    if (keystorePropsFile.exists()) {
+        keystorePropsFile.inputStream().use { load(it) }
+    }
 }
 
 android {
@@ -12,9 +22,20 @@ android {
         applicationId = "com.saydralink.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = 5
+        versionName = "0.4.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    signingConfigs {
+        if (keystorePropsFile.exists() && !keystoreProps.getProperty("storeFile").isNullOrBlank()) {
+            create("releaseCustom") {
+                storeFile = File(keystoreProps.getProperty("storeFile"))
+                storePassword = keystoreProps.getProperty("storePassword")
+                keyAlias = keystoreProps.getProperty("keyAlias")
+                keyPassword = keystoreProps.getProperty("keyPassword")
+            }
+        }
     }
 
     buildTypes {
@@ -24,8 +45,9 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // 首版提供可直接安装的签名 APK（使用项目内置开发签名，无需用户手工再签名）
-            signingConfig = signingConfigs.getByName("debug")
+            // 默认沿用与 v0.3.0 一致的开发签名确保可直接覆盖现有 APK 不丢配对；
+            // 如配置了本地 keystore.properties 则切换为正式发布签名（配合应用内加密迁移包保留配对与草稿）。
+            signingConfig = signingConfigs.findByName("releaseCustom") ?: signingConfigs.getByName("debug")
         }
     }
 
@@ -74,4 +96,5 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

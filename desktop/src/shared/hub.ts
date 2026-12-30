@@ -65,7 +65,7 @@ export type Appearance = 'light' | 'dark' | 'system'
 export type ShortcutTarget = 'dictate' | 'translate' | 'ask' | 'pasteLast'
 export type CaptureResult = { ok: true; keys: Shortcut } | { ok: false; error: string } | null // null = cancelled
 
-export type HubPage = 'home' | 'history' | 'dictionary'
+export type HubPage = 'home' | 'transfer' | 'history' | 'dictionary'
 // welcome: first-run guide; permissions: macOS only, when one was lost after setup
 export type HubRoute = HubPage | 'settings' | 'models' | 'about' | 'welcome' | 'permissions'
 
@@ -85,14 +85,14 @@ export interface AppInfo {
   whatsNew: string[] // what the running version changed (its bundled release notes)
 }
 
-// In-app update. 'available' is macOS only: there is a new release but it can't be installed in place.
+// In-app update. 'available' is macOS/portable only; 'deferred' means downloaded and waiting for recording/transfer to end.
 export type UpdateState =
   | { kind: 'idle' }
   | { kind: 'checking' }
   | { kind: 'latest' }
-  | { kind: 'available'; version: string; notes: string[] }
+  | { kind: 'available'; version: string; notes: string[]; portable?: boolean }
   | { kind: 'downloading'; version: string; notes: string[]; percent: number }
-  | { kind: 'ready'; version: string; notes: string[] }
+  | { kind: 'ready'; version: string; notes: string[]; deferredReason?: string }
   | { kind: 'installing'; version: string } // quitting so the installer can run
   | { kind: 'error'; message: string }
 
@@ -127,4 +127,4 @@ export const HUB = {
   updateChanged: 'hub:update-changed'
 } as const
 
-export type HubChange = 'history' | 'dictionary' | 'settings'
+export type HubChange = 'history' | 'dictionary' | 'settings' | 'transfer'

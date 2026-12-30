@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import QRCode from 'qrcode'
-import type { ActivePairingSession, PairedDevicePublic } from '../../shared/lan-types'
+import type { ActivePairingSession, PairedDevicePublic, PhoneMode } from '../../shared/lan-types'
 
 export const PAIR_CODE_TTL_MS = 120_000
 export const PAIR_MAX_ATTEMPTS = 5
@@ -238,7 +238,7 @@ export class PairingManager {
     return false
   }
 
-  listPublic(connectedDeviceId: string | null, connectedMode?: 'mic' | 'system_mic' | 'text'): PairedDevicePublic[] {
+  listPublic(connectedDeviceId: string | null, connectedMode?: PhoneMode): PairedDevicePublic[] {
     return this.devices
       .map((d) => ({
         id: d.id,

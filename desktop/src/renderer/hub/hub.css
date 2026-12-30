@@ -2313,3 +2313,242 @@ input[type='checkbox'] {
   line-height: 18px;
   color: var(--text-2);
 }
+.vmic-mute-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-2);
+  flex-shrink: 0;
+}
+
+/* ---------- 剪贴板与互传页面 ---------- */
+.transfer-page {
+  gap: 12px;
+}
+.transfer-page.drag-over {
+  outline: 2px dashed var(--accent);
+  outline-offset: -4px;
+  border-radius: 12px;
+}
+.transfer-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.transfer-sub {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+.transfer-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.transfer-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border-thin);
+  background: var(--fill-thin);
+}
+.transfer-conn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.transfer-conn b {
+  display: block;
+  font-size: 13px;
+  color: var(--text-1);
+}
+.transfer-conn small {
+  font-size: 12px;
+  color: var(--text-3);
+}
+.transfer-sync-ctrl {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.transfer-sync-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.transfer-compose {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+}
+.transfer-input {
+  flex: 1;
+  min-height: 54px;
+  resize: vertical;
+}
+.transfer-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.transfer-empty {
+  padding: 44px 20px;
+  text-align: center;
+  border: 1px dashed var(--border-thin);
+  border-radius: 12px;
+  color: var(--text-3);
+}
+.transfer-empty p {
+  font-size: 14px;
+  color: var(--text-2);
+  margin-bottom: 6px;
+}
+.transfer-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.transfer-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border-thin);
+  background: var(--bg-top);
+}
+.transfer-card.is-error {
+  border-color: var(--error);
+}
+.transfer-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.transfer-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.t-badge {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-weight: 500;
+}
+.t-badge.dir-out {
+  background: var(--accent-1);
+  color: var(--accent);
+}
+.t-badge.dir-in {
+  background: var(--success-1);
+  color: var(--success);
+}
+.t-badge.kind {
+  background: var(--fill-thin);
+  color: var(--text-2);
+}
+.t-badge.ok {
+  color: var(--success);
+}
+.t-badge.wait,
+.t-badge.prog {
+  color: var(--accent);
+}
+.t-badge.err {
+  color: var(--error);
+}
+.transfer-time {
+  font-size: 11px;
+  color: var(--text-4);
+  font-variant-numeric: tabular-nums;
+}
+.transfer-text-body {
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--text-1);
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+  max-height: 180px;
+  overflow: auto;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--fill-thin);
+}
+.transfer-file-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.transfer-thumb {
+  width: 72px;
+  height: 72px;
+  object-fit: cover;
+  border-radius: 8px;
+  border: 1px solid var(--border-thin);
+  cursor: pointer;
+  flex-shrink: 0;
+  background: var(--fill-thin);
+}
+.transfer-file-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.transfer-file-name {
+  font-size: 13px;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.transfer-file-meta small {
+  font-size: 12px;
+  color: var(--text-3);
+}
+.transfer-progress {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--fill-thin);
+  overflow: hidden;
+  margin-top: 2px;
+}
+.transfer-progress i {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.15s linear;
+}
+.transfer-err {
+  font-size: 12px;
+  color: var(--error);
+}
+.transfer-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.transfer-preview-full {
+  display: block;
+  max-width: 100%;
+  max-height: 70vh;
+  margin: 0 auto;
+  border-radius: 8px;
+}

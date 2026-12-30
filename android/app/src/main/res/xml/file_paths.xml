@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- 互传接收的图片、截图、PDF、ZIP 文件（用于预览、打开与分享到微信等应用） -->
+    <files-path
+        name="transfers"
+        path="transfers/" />
+    <!-- 应用内更新下载的 APK 缓存目录（交给系统包安装器确认安装） -->
+    <cache-path
+        name="updates"
+        path="updates/" />
+</paths>
