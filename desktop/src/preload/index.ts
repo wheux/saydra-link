@@ -18,8 +18,11 @@ import {
 } from '../shared/types'
 import {
   LAN_IPC,
+  TRANSFER_IPC,
   type ActivePairingSession,
   type LanStatus,
+  type TransferItem,
+  type TransferState,
   type VirtualAudioDeviceInfo
 } from '../shared/lan-types'
 import {
@@ -137,7 +140,25 @@ const api = {
   onVmicMuted: (cb: (muted: boolean) => void) => on(LAN_IPC.vmicSetMuted, cb),
   sendVmicStats: (stats: { bufferMs: number; underruns: number; overruns: number; error?: string }) =>
     ipcRenderer.send(LAN_IPC.vmicStats, stats),
-  sendVmicDevices: (devices: VirtualAudioDeviceInfo[]) => ipcRenderer.send(LAN_IPC.vmicDevicesReport, devices)
+  sendVmicDevices: (devices: VirtualAudioDeviceInfo[]) => ipcRenderer.send(LAN_IPC.vmicDevicesReport, devices),
+  // 剪贴板与文件双向互传
+  transferGetState: (): Promise<TransferState | null> => ipcRenderer.invoke(TRANSFER_IPC.getState),
+  onTransferState: (cb: (s: TransferState) => void) => on(TRANSFER_IPC.stateChanged, cb),
+  transferSetClipboardSync: (enabled: boolean): Promise<TransferState | null> =>
+    ipcRenderer.invoke(TRANSFER_IPC.setClipboardSync, enabled),
+  transferSendText: (text: string): Promise<TransferItem> => ipcRenderer.invoke(TRANSFER_IPC.sendText, text),
+  transferSendFiles: (filePaths: string[]): Promise<TransferItem[]> =>
+    ipcRenderer.invoke(TRANSFER_IPC.sendFiles, filePaths),
+  transferPickAndSendFiles: (): Promise<TransferItem[]> => ipcRenderer.invoke(TRANSFER_IPC.pickAndSendFiles),
+  transferRetryItem: (id: string): Promise<TransferItem> => ipcRenderer.invoke(TRANSFER_IPC.retryItem, id),
+  transferDeleteItem: (id: string): Promise<boolean> => ipcRenderer.invoke(TRANSFER_IPC.deleteItem, id),
+  transferClearItems: (): Promise<void> => ipcRenderer.invoke(TRANSFER_IPC.clearItems),
+  transferCopyItemText: (text: string): Promise<void> => ipcRenderer.invoke(TRANSFER_IPC.copyItemText, text),
+  transferOpenFile: (id: string): Promise<Result> => ipcRenderer.invoke(TRANSFER_IPC.openFile, id),
+  transferRevealFile: (id: string): Promise<Result> => ipcRenderer.invoke(TRANSFER_IPC.revealFile, id),
+  transferOpenReceiveDir: (): Promise<void> => ipcRenderer.invoke(TRANSFER_IPC.openReceiveDir),
+  transferReadImagePreview: (id: string): Promise<string | null> =>
+    ipcRenderer.invoke(TRANSFER_IPC.readImagePreview, id)
 }
 
 export type ReaApi = typeof api

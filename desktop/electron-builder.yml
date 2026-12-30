@@ -36,6 +36,12 @@ win:
 nsis:
   artifactName: SaydraLink-Setup-${version}.${ext}
   oneClick: false
+  perMachine: false
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   shortcutName: Saydra Link
+  include: build/installer.nsh
+publish:
+  provider: github
+  owner: wheux
+  repo: saydra-link

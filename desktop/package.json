@@ -1,7 +1,7 @@
 {
   "name": "saydra-link",
   "productName": "Saydra Link",
-  "version": "0.3.0-link.3",
+  "version": "0.4.0",
   "description": "Saydra Link: 独立改版，支持安卓手机局域网麦克风、电脑通用系统麦克风与传文字互联",
   "private": true,
   "type": "module",

@@ -8,10 +8,42 @@ export const DEFAULT_LAN_DISCOVERY_PORT = 48766
 // - mic: 手机麦克风（Saydra 听写）
 // - system_mic: 电脑通用麦克风（经虚拟音频线供游戏/Discord/会议软件使用，绝不触发 Saydra 识别或粘贴）
 // - text: 传文字（仅传纯文本）
-export type PhoneMode = 'mic' | 'system_mic' | 'text'
+export type PhoneMode = 'mic' | 'system_mic' | 'text' | 'transfer'
 export type AudioPurpose = 'dictate' | 'system_mic'
 export type RefineMode = 'raw' | 'ai' // 默认 'raw' 原样输出；'ai' 走原版 Saydra 大模型润色，失败降级原文
-export type LanActivitySource = 'idle' | 'phone-audio' | 'phone-system-mic' | 'phone-text'
+export type LanActivitySource = 'idle' | 'phone-audio' | 'phone-system-mic' | 'phone-text' | 'phone-transfer'
+
+export type TransferDirection = 'pc_to_phone' | 'phone_to_pc'
+export type TransferKind = 'text' | 'image' | 'file'
+export type TransferStatus = 'pending' | 'transferring' | 'done' | 'error'
+export type TransferSource = 'clipboard' | 'manual' | 'share'
+
+export interface TransferItem {
+  id: string
+  direction: TransferDirection
+  kind: TransferKind
+  status: TransferStatus
+  createdAt: number
+  updatedAt: number
+  deviceId?: string
+  deviceName?: string
+  text?: string
+  fileName?: string
+  mimeType?: string
+  size?: number
+  transferredBytes?: number
+  localPath?: string
+  previewDataUrl?: string
+  source?: TransferSource
+  error?: string
+}
+
+export interface TransferState {
+  clipboardSyncEnabled: boolean
+  receiveDir: string
+  activeCount: number
+  items: TransferItem[]
+}
 
 export interface LanNetworkInterface {
   name: string
@@ -115,4 +147,21 @@ export const LAN_IPC = {
   vmicStop: 'vmic:stop',
   vmicStats: 'vmic:stats',
   vmicDevicesReport: 'vmic:devices-report'
+} as const
+
+export const TRANSFER_IPC = {
+  getState: 'transfer:get-state',
+  stateChanged: 'transfer:state-changed',
+  setClipboardSync: 'transfer:set-clipboard-sync',
+  sendText: 'transfer:send-text',
+  sendFiles: 'transfer:send-files',
+  pickAndSendFiles: 'transfer:pick-and-send-files',
+  retryItem: 'transfer:retry-item',
+  deleteItem: 'transfer:delete-item',
+  clearItems: 'transfer:clear-items',
+  copyItemText: 'transfer:copy-item-text',
+  openFile: 'transfer:open-file',
+  revealFile: 'transfer:reveal-file',
+  openReceiveDir: 'transfer:open-receive-dir',
+  readImagePreview: 'transfer:read-image-preview'
 } as const

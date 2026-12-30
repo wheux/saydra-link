@@ -33,6 +33,8 @@ import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -69,9 +71,11 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.saydralink.app.data.AppMode
+import com.saydralink.app.data.AppUpdateState
 import com.saydralink.app.data.ConnectionState
 import com.saydralink.app.data.PairedAuthState
 import com.saydralink.app.data.RefineMode
+import com.saydralink.app.data.TransferRecord
 
 @Composable
 fun MainScreen(
@@ -104,7 +108,23 @@ fun MainScreen(
     onOpenDiag: () -> Unit,
     onCloseDiag: () -> Unit,
     onClearDiag: () -> Unit,
-    onOpenAppSettings: () -> Unit
+    onOpenAppSettings: () -> Unit,
+    onSendFromClipboard: () -> Unit,
+    onPickFilesToSend: () -> Unit,
+    onCopyTransferText: (String) -> Unit,
+    onSaveTransfer: (TransferRecord) -> Unit,
+    onShareTransfer: (TransferRecord) -> Unit,
+    onOpenTransfer: (TransferRecord) -> Unit,
+    onRetryTransfer: (String) -> Unit,
+    onDeleteTransfer: (String) -> Unit,
+    onClearTransfers: () -> Unit,
+    onOpenUpdateDialog: () -> Unit,
+    onCloseUpdateDialog: () -> Unit,
+    onCheckUpdate: () -> Unit,
+    onDownloadUpdate: () -> Unit,
+    onInstallDownloadedUpdate: () -> Unit,
+    onExportMigration: (String) -> Unit,
+    onImportMigration: (String) -> Unit
 ) {
     Scaffold(containerColor = Color(0xFFF6F7FA)) { innerPadding ->
         Column(
@@ -123,16 +143,38 @@ fun MainScreen(
                 onSearchLanPc = onSearchLanPc,
                 onOpenUpdateAddr = onOpenUpdateAddr,
                 onUnpair = onUnpair,
-                onOpenDiag = onOpenDiag
+                onOpenDiag = onOpenDiag,
+                onOpenUpdateDialog = onOpenUpdateDialog
             )
+
+            // 发现新版本或待安装更新时的顶部轻提示条（绝不打断录音或传文件）
+            when (val u = state.updateState) {
+                is AppUpdateState.Available -> {
+                    WarningCard(
+                        title = "发现 Saydra Link 新版本 v${u.release.versionName}",
+                        body = "从独立 HTTPS 发布源应用内下载并交给系统确认安装，保留配对与草稿。",
+                        actionLabel = "查看 / 更新",
+                        onAction = onOpenUpdateDialog
+                    )
+                }
+                is AppUpdateState.ReadyToInstall -> {
+                    WarningCard(
+                        title = "新版本 v${u.release.versionName} 已下载就绪",
+                        body = u.deferredReason ?: "校验通过，点击即可交给系统确认安装（无需重新扫码）。",
+                        actionLabel = if (u.deferredReason != null) "查看状态" else "立即安装",
+                        onAction = if (u.deferredReason != null) onOpenUpdateDialog else onInstallDownloadedUpdate
+                    )
+                }
+                else -> Unit
+            }
 
             if (state.storageWarning != null) {
                 WarningCard(title = "凭据存储提醒", body = state.storageWarning)
             }
 
-            // 三模式切换（共用已配对电脑与同一条 WSS 连接，切换绝不重新配对）
+            // 模式切换：保留三个语音/文字模式 + 剪贴板与互传（共用一次配对，切换绝不重新配对）
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                val modes = listOf(AppMode.MIC, AppMode.SYSTEM_MIC, AppMode.TEXT)
+                val modes = listOf(AppMode.MIC, AppMode.SYSTEM_MIC, AppMode.TEXT, AppMode.TRANSFER)
                 modes.forEachIndexed { idx, mode ->
                     SegmentedButton(
                         selected = state.mode == mode,
@@ -143,11 +185,12 @@ fun MainScreen(
                                 AppMode.MIC -> Icons.Default.Mic
                                 AppMode.SYSTEM_MIC -> Icons.Default.HeadsetMic
                                 AppMode.TEXT -> Icons.Default.EditNote
+                                AppMode.TRANSFER -> Icons.Default.SwapHoriz
                             }
-                            Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Icon(icon, contentDescription = null, modifier = Modifier.size(15.dp))
                         }
                     ) {
-                        Text(mode.shortLabel, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                        Text(mode.shortLabel, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                     }
                 }
             }
@@ -185,10 +228,22 @@ fun MainScreen(
                     onSendDraft = onSendDraft,
                     onClearDraft = onClearDraft
                 )
+                AppMode.TRANSFER -> TransferModePane(
+                    state = state,
+                    onSendFromClipboard = onSendFromClipboard,
+                    onPickFilesToSend = onPickFilesToSend,
+                    onCopyTextToPhone = onCopyTransferText,
+                    onSaveToPublic = onSaveTransfer,
+                    onShareFile = onShareTransfer,
+                    onOpenFile = onOpenTransfer,
+                    onRetryTransfer = onRetryTransfer,
+                    onDeleteTransfer = onDeleteTransfer,
+                    onClearTransfers = onClearTransfers
+                )
             }
 
             Text(
-                text = "当前模式：${state.mode.label} · 三模式共用一次配对 · 局域网 TLS 1.3 加密直连",
+                text = "当前模式：${state.mode.label} · 复用一次配对 · 局域网 TLS 1.3 加密直连",
                 style = MaterialTheme.typography.bodySmall,
                 color = Color(0xFF6B7280),
                 modifier = Modifier.padding(top = 4.dp, bottom = 12.dp)
@@ -226,6 +281,19 @@ fun MainScreen(
             onClear = onClearDiag
         )
     }
+
+    if (state.showUpdateDialog) {
+        UpdateAndMigrationDialog(
+            updateState = state.updateState,
+            migrationBanner = state.migrationBanner,
+            onDismiss = onCloseUpdateDialog,
+            onCheckUpdate = onCheckUpdate,
+            onDownloadUpdate = onDownloadUpdate,
+            onInstallDownloaded = onInstallDownloadedUpdate,
+            onExportMigration = onExportMigration,
+            onImportMigration = onImportMigration
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -237,7 +305,8 @@ private fun ConnectionHeaderCard(
     onSearchLanPc: () -> Unit,
     onOpenUpdateAddr: () -> Unit,
     onUnpair: () -> Unit,
-    onOpenDiag: () -> Unit
+    onOpenDiag: () -> Unit,
+    onOpenUpdateDialog: () -> Unit
 ) {
     val host = state.pairedHost
     val (dotColor, title, subtitle) = when (val auth = state.authState) {
@@ -334,6 +403,14 @@ private fun ConnectionHeaderCard(
                             Text("改地址(复用授权)", fontSize = 12.sp)
                         }
                     }
+                    TextButton(onClick = onOpenUpdateDialog) {
+                        Icon(Icons.Default.SystemUpdate, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text(
+                            if (state.updateState is AppUpdateState.Available || state.updateState is AppUpdateState.ReadyToInstall) "有更新" else "更新/迁移",
+                            fontSize = 12.sp
+                        )
+                    }
                     TextButton(onClick = onOpenDiag) {
                         Text("诊断日志", fontSize = 12.sp)
                     }
@@ -342,6 +419,14 @@ private fun ConnectionHeaderCard(
                     }
                     TextButton(onClick = onUnpair) {
                         Text("解除配对", fontSize = 12.sp, color = Color(0xFFDC2626))
+                    }
+                }
+            } else {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = onOpenUpdateDialog) {
+                        Icon(Icons.Default.SystemUpdate, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("检查更新 / 导入迁移包", fontSize = 12.sp)
                     }
                 }
             }

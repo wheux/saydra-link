@@ -1,12 +1,16 @@
 package com.saydralink.app
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -19,13 +23,19 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import com.saydralink.app.data.TransferRecord
+import com.saydralink.app.network.AppUpdater
 import com.saydralink.app.ui.AppController
 import com.saydralink.app.ui.MainScreen
 import com.saydralink.app.ui.PortraitCaptureActivity
+import java.io.File
 
 class MainActivity : ComponentActivity() {
     private lateinit var controller: AppController
     private var pendingMicAction: (() -> Unit)? = null
+    private var pendingExportPassphrase: String? = null
+    private var pendingImportPassphrase: String? = null
+    private var pendingApkToInstall: File? = null
 
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -44,7 +54,6 @@ class MainActivity : ComponentActivity() {
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ ->
-        // 通知权限无论是否允许都不阻塞启动通用麦克风，但允许后可在通知栏看到常驻录音提示与停止按钮
         controller.startSystemMic()
     }
 
@@ -55,11 +64,74 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val pickFilesLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            controller.sendFilesToPc(uris, source = "manual")
+        }
+    }
+
+    private val exportMigrationLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        val pass = pendingExportPassphrase
+        pendingExportPassphrase = null
+        if (uri == null || pass.isNullOrBlank()) return@registerForActivityResult
+        val exported = controller.exportMigrationBundle(pass)
+        if (exported.isFailure) {
+            controller.setMigrationBanner("导出失败：${exported.exceptionOrNull()?.message}")
+            return@registerForActivityResult
+        }
+        runCatching {
+            contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(exported.getOrThrow().toByteArray(Charsets.UTF_8))
+            } ?: error("无法写入目标文件")
+        }.onSuccess {
+            controller.setMigrationBanner("已导出加密迁移包（含配对与草稿），换签名重装后导入即可免扫码恢复")
+            Toast.makeText(this, "迁移包导出成功", Toast.LENGTH_SHORT).show()
+        }.onFailure { err ->
+            controller.setMigrationBanner("保存迁移包失败：${err.message}")
+        }
+    }
+
+    private val importMigrationLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val pass = pendingImportPassphrase
+        pendingImportPassphrase = null
+        if (uri == null || pass.isNullOrBlank()) return@registerForActivityResult
+        runCatching {
+            contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                ?: error("无法读取迁移文件")
+        }.onSuccess { json ->
+            val res = controller.importMigrationBundle(json, pass)
+            if (res.isSuccess) {
+                Toast.makeText(this, "配对与草稿已恢复", Toast.LENGTH_SHORT).show()
+            }
+        }.onFailure { err ->
+            controller.setMigrationBanner("读取迁移包失败：${err.message}")
+        }
+    }
+
+    private val unknownSourcesLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val apk = pendingApkToInstall
+        if (apk != null && apk.exists() && canInstallPackages()) {
+            pendingApkToInstall = null
+            launchSystemApkInstaller(apk)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         controller = AppController(this)
         controller.onRemoteStartRequested = {
             ensureMicPermissionThen { controller.startMicRecording() }
+        }
+        controller.onRequestInstallApk = { apkFile ->
+            installApkWithPermissionCheck(apkFile)
         }
 
         lifecycle.addObserver(LifecycleEventObserver { _, event ->
@@ -69,6 +141,9 @@ class MainActivity : ComponentActivity() {
                 else -> Unit
             }
         })
+
+        // 处理外部相册/文件管理器「分享 → Saydra Link」冷启动
+        handleIncomingShareIntent(intent)
 
         setContent {
             MaterialTheme {
@@ -103,15 +178,170 @@ class MainActivity : ComponentActivity() {
                     onOpenDiag = { controller.openDiagDialog() },
                     onCloseDiag = { controller.closeDiagDialog() },
                     onClearDiag = { controller.clearDiagLogs() },
-                    onOpenAppSettings = { openSystemAppSettings() }
+                    onOpenAppSettings = { openSystemAppSettings() },
+                    onSendFromClipboard = { readClipboardAndSendToPc() },
+                    onPickFilesToSend = { pickFilesLauncher.launch(arrayOf("*/*")) },
+                    onCopyTransferText = { copyTextToPhoneClipboard(it) },
+                    onSaveTransfer = { controller.saveTransferToPublic(it) },
+                    onShareTransfer = { shareTransferRecord(it) },
+                    onOpenTransfer = { openTransferRecord(it) },
+                    onRetryTransfer = { controller.retryTransfer(it) },
+                    onDeleteTransfer = { controller.deleteTransfer(it) },
+                    onClearTransfers = { controller.clearTransfers() },
+                    onOpenUpdateDialog = { controller.openUpdateDialog() },
+                    onCloseUpdateDialog = { controller.closeUpdateDialog() },
+                    onCheckUpdate = { controller.checkForAppUpdate(silent = false) },
+                    onDownloadUpdate = { controller.downloadAppUpdate() },
+                    onInstallDownloadedUpdate = { controller.requestInstallDownloadedUpdate() },
+                    onExportMigration = { pass ->
+                        pendingExportPassphrase = pass
+                        exportMigrationLauncher.launch("SaydraLink-migration.slbackup.json")
+                    },
+                    onImportMigration = { pass ->
+                        pendingImportPassphrase = pass
+                        importMigrationLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                    }
                 )
             }
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingShareIntent(intent)
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         controller.release()
+    }
+
+    private fun handleIncomingShareIntent(intent: Intent?) {
+        if (intent == null) return
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val streamUri = getParcelableUriExtra(intent, Intent.EXTRA_STREAM)
+                if (streamUri != null) {
+                    controller.sendFilesToPc(listOf(streamUri), source = "share")
+                } else {
+                    val text = intent.getStringExtra(Intent.EXTRA_TEXT)
+                    if (!text.isNullOrBlank()) {
+                        controller.switchMode(com.saydralink.app.data.AppMode.TRANSFER)
+                        controller.sendTransferTextToPc(text, source = "share")
+                    }
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val uris = getParcelableUriListExtra(intent, Intent.EXTRA_STREAM)
+                if (uris.isNotEmpty()) {
+                    controller.sendFilesToPc(uris, source = "share")
+                }
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getParcelableUriExtra(intent: Intent, key: String): Uri? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(key, Uri::class.java)
+        } else {
+            intent.getParcelableExtra(key)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getParcelableUriListExtra(intent: Intent, key: String): List<Uri> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableArrayListExtra(key, Uri::class.java) ?: emptyList()
+        } else {
+            intent.getParcelableArrayListExtra<Uri>(key) ?: emptyList()
+        }
+    }
+
+    private fun readClipboardAndSendToPc() {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val clip = cm?.primaryClip
+        if (clip == null || clip.itemCount == 0) {
+            controller.setTransferBanner("手机剪贴板为空，请先复制文字或图片后再点发送")
+            return
+        }
+        val item = clip.getItemAt(0)
+        val uri = item.uri
+        if (uri != null) {
+            controller.sendFilesToPc(listOf(uri), source = "clipboard")
+            return
+        }
+        val text = item.coerceToText(this)?.toString()
+        if (text.isNullOrEmpty()) {
+            controller.setTransferBanner("当前剪贴板没有可发送的文字")
+            return
+        }
+        controller.sendTransferTextToPc(text, source = "clipboard")
+    }
+
+    private fun copyTextToPhoneClipboard(text: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        cm.setPrimaryClip(ClipData.newPlainText("Saydra Link", text))
+        controller.setTransferBanner("已复制到手机剪贴板，可切换到微信直接粘贴")
+        Toast.makeText(this, "已复制，可去微信粘贴", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun shareTransferRecord(rec: TransferRecord) {
+        val path = rec.localPath
+        if (path.isNullOrBlank() || !File(path).exists()) {
+            Toast.makeText(this, "本地文件不存在，请先重试下载", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val intent = controller.transferStore.buildShareIntent(
+            localFile = File(path),
+            mimeType = rec.mimeType ?: "*/*",
+            chooserTitle = "分享到微信或其他应用"
+        )
+        runCatching { startActivity(intent) }
+            .onFailure { Toast.makeText(this, "无法打开系统分享面板：${it.message}", Toast.LENGTH_SHORT).show() }
+    }
+
+    private fun openTransferRecord(rec: TransferRecord) {
+        val path = rec.localPath
+        if (path.isNullOrBlank() || !File(path).exists()) {
+            Toast.makeText(this, "本地文件不存在", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val intent = controller.transferStore.buildOpenIntent(File(path), rec.mimeType ?: "*/*")
+        runCatching { startActivity(intent) }
+            .onFailure { Toast.makeText(this, "未找到可打开此文件的应用，可尝试点击「分享」", Toast.LENGTH_SHORT).show() }
+    }
+
+    private fun canInstallPackages(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            packageManager.canRequestPackageInstalls()
+        } else {
+            true
+        }
+    }
+
+    private fun installApkWithPermissionCheck(apkFile: File) {
+        if (!apkFile.exists()) {
+            Toast.makeText(this, "安装包缓存不存在，请重新下载", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!canInstallPackages() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            pendingApkToInstall = apkFile
+            Toast.makeText(this, "请先允许 Saydra Link 安装应用更新", Toast.LENGTH_LONG).show()
+            val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            runCatching { unknownSourcesLauncher.launch(intent) }
+            return
+        }
+        launchSystemApkInstaller(apkFile)
+    }
+
+    private fun launchSystemApkInstaller(apkFile: File) {
+        val intent = AppUpdater.buildInstallApkIntent(this, apkFile)
+        runCatching { startActivity(intent) }
+            .onFailure { Toast.makeText(this, "调起系统安装器失败：${it.message}", Toast.LENGTH_LONG).show() }
     }
 
     private fun ensureMicPermissionThen(onGranted: () -> Unit) {

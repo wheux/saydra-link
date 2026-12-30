@@ -1,20 +1,32 @@
 package com.saydralink.app.ui
 
 import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import com.saydralink.app.BuildConfig
 import com.saydralink.app.audio.MicStreamRecorder
 import com.saydralink.app.data.AppMode
+import com.saydralink.app.data.AppUpdateState
 import com.saydralink.app.data.AudioSessionResult
 import com.saydralink.app.data.ConnectionState
 import com.saydralink.app.data.DiagLogStore
 import com.saydralink.app.data.DraftStore
+import com.saydralink.app.data.MigrationBackup
 import com.saydralink.app.data.PairedAuthState
 import com.saydralink.app.data.PairedHost
 import com.saydralink.app.data.PairingStore
 import com.saydralink.app.data.PcHelloState
 import com.saydralink.app.data.RefineMode
+import com.saydralink.app.data.TransferDirection
+import com.saydralink.app.data.TransferKind
+import com.saydralink.app.data.TransferRecord
+import com.saydralink.app.data.TransferStatus
+import com.saydralink.app.data.TransferStore
+import com.saydralink.app.network.AppUpdater
 import com.saydralink.app.network.LanSessionClient
 import com.saydralink.app.network.NetworkMonitor
 import com.saydralink.app.network.PairClient
+import com.saydralink.app.network.TransferHttpClient
 import com.saydralink.app.service.SystemMicForegroundService
 import com.saydralink.app.speech.SystemSpeechInput
 import kotlinx.coroutines.CoroutineScope
@@ -27,7 +39,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
+import java.io.FileOutputStream
 import java.util.UUID
 
 data class AppUiState(
@@ -72,6 +87,14 @@ data class AppUiState(
     val speechPartial: String = "",
     val textSending: Boolean = false,
     val textBanner: String? = null,
+    // 剪贴板与文件互传
+    val transfers: List<TransferRecord> = emptyList(),
+    val activeTransferCount: Int = 0,
+    val transferBanner: String? = null,
+    // 应用内更新与数据迁移
+    val updateState: AppUpdateState = AppUpdateState.Idle,
+    val showUpdateDialog: Boolean = false,
+    val migrationBanner: String? = null,
     // 权限提示
     val micPermissionDeniedHint: String? = null
 ) {
@@ -96,6 +119,7 @@ class AppController(context: Context) {
     private val pairingStore = PairingStore(appContext)
     private val draftStore = DraftStore(appContext)
     private val diagStore = DiagLogStore(appContext)
+    val transferStore = TransferStore(appContext)
     private val recorder = MicStreamRecorder()
     private val speech = SystemSpeechInput(appContext)
 
@@ -132,13 +156,17 @@ class AppController(context: Context) {
     @Volatile private var activeAudioSessionId: UUID? = null
     @Volatile private var activeAudioPurpose: String? = null
     @Volatile private var pendingTextMsgId: String? = null
+    private val activeTransferIds = mutableSetOf<String>()
+    private var deferredInstallRequested = false
 
     var onRemoteStartRequested: (() -> Unit)? = null
+    var onRequestInstallApk: ((File) -> Unit)? = null
 
     init {
         val loaded = pairingStore.loadDetailed()
         val savedHost = loaded.host
         val savedDraft = draftStore.load()
+        val savedTransfers = transferStore.loadAll()
         val speechAvail = speech.checkAvailability()
         val initialLogs = diagStore.append(
             "app_start",
@@ -153,6 +181,7 @@ class AppController(context: Context) {
                 diagLines = initialLogs,
                 draftText = savedDraft.text,
                 draftMsgId = savedDraft.msgId,
+                transfers = savedTransfers,
                 speechAvailable = speechAvail.available,
                 speechAvailabilityHint = if (speechAvail.available) "" else speechAvail.detail,
                 // 仅当真正未配对且无存储读取异常时才默认打开配对弹窗
@@ -169,6 +198,11 @@ class AppController(context: Context) {
         if (savedHost != null) {
             lan.connect(savedHost, "app_start")
         }
+        // 启动后静默检查一次独立发布源更新（不打扰正在使用的用户）
+        scope.launch {
+            delay(3500)
+            checkForAppUpdate(silent = true)
+        }
     }
 
     private fun logDiag(event: String, detail: String = "") {
@@ -180,6 +214,10 @@ class AppController(context: Context) {
         scope.launch {
             lan.connectionState.collect { conn ->
                 _state.update { it.copy(connectionState = conn) }
+                if (conn is ConnectionState.Connected) {
+                    // 重连成功后自动续传等待中的分享/发送队列
+                    autoSendPendingOutgoingTransfers()
+                }
             }
         }
         scope.launch {
@@ -377,6 +415,27 @@ class AppController(context: Context) {
                     "cancel" -> {
                         if (_state.value.micRecording || _state.value.micStarting) cancelMicRecording("pc_cancel")
                     }
+                }
+            }
+        }
+        scope.launch {
+            lan.incomingTransfers.collect { rec ->
+                handleIncomingTransferFromPc(rec)
+            }
+        }
+        scope.launch {
+            lan.transferAcks.collect { (id, status, err) ->
+                updateTransferRecord(id) { cur ->
+                    cur.copy(
+                        status = if (status == "done") TransferStatus.DONE else TransferStatus.ERROR,
+                        transferredBytes = if (status == "done") cur.size else cur.transferredBytes,
+                        error = if (status == "done") null else (err ?: "电脑端接收失败")
+                    )
+                }
+                if (status == "done") {
+                    _state.update { it.copy(transferBanner = "文字已发到电脑，可在电脑端一键复制") }
+                } else {
+                    _state.update { it.copy(transferBanner = "文字发送失败：${err ?: "未知错误"}，可点击重试") }
                 }
             }
         }
@@ -582,7 +641,8 @@ class AppController(context: Context) {
         if (_state.value.micRecording || _state.value.micStarting) {
             cancelMicRecording("mode_switch")
         }
-        if (_state.value.sysMicStreaming) {
+        // 切到「互传」页面时允许电脑通用麦克风继续后台供音；切往其他语音/文字模式时才停通用麦
+        if (_state.value.sysMicStreaming && target != AppMode.TRANSFER) {
             stopSystemMic("mode_switch")
         }
         if (_state.value.speechListening) {
@@ -734,6 +794,7 @@ class AppController(context: Context) {
                 micBanner = if (reason == "user_cancel") "已取消录音并释放手机麦克风" else it.micBanner
             )
         }
+        checkDeferredUpdateInstall()
     }
 
     // ---------- 模式二：电脑通用麦克风（供游戏 / Discord / 会议 / 录音软件使用，绝不触发 Saydra 识别或粘贴） ----------
@@ -822,6 +883,7 @@ class AppController(context: Context) {
                 sysMicBanner = "已停止电脑通用麦克风并释放手机麦克风（电脑端已清空残余音频恢复静音）"
             )
         }
+        checkDeferredUpdateInstall()
     }
 
     fun toggleSystemMicMute() {
@@ -844,6 +906,7 @@ class AppController(context: Context) {
             )
         }
         logDiag("capture_stopped", "reason=$reason")
+        checkDeferredUpdateInstall()
     }
 
     // ---------- 模式三：传文字（纯文本，绝不发音频） ----------
@@ -938,6 +1001,546 @@ class AppController(context: Context) {
                 }
             }
         }
+    }
+
+    // ---------- 剪贴板与文件双向互传（复用已配对 TLS 1.3 连接，绝不发给未配对设备） ----------
+
+    private fun upsertTransferRecord(rec: TransferRecord) {
+        val nextList = _state.value.transfers.toMutableList()
+        val idx = nextList.indexOfFirst { it.id == rec.id }
+        if (idx >= 0) nextList[idx] = rec else nextList.add(0, rec)
+        val trimmed = nextList.take(100)
+        transferStore.saveAll(trimmed)
+        _state.update { it.copy(transfers = trimmed, activeTransferCount = activeTransferIds.size) }
+    }
+
+    private fun updateTransferRecord(id: String, transform: (TransferRecord) -> TransferRecord) {
+        val list = _state.value.transfers.toMutableList()
+        val idx = list.indexOfFirst { it.id == id }
+        if (idx < 0) return
+        list[idx] = transform(list[idx])
+        transferStore.saveAll(list)
+        _state.update { it.copy(transfers = list, activeTransferCount = activeTransferIds.size) }
+    }
+
+    private fun markTransferActive(id: String, active: Boolean) {
+        if (active) activeTransferIds.add(id) else activeTransferIds.remove(id)
+        _state.update { it.copy(activeTransferCount = activeTransferIds.size) }
+        if (!active) checkDeferredUpdateInstall()
+    }
+
+    private fun handleIncomingTransferFromPc(rec: TransferRecord) {
+        val exists = _state.value.transfers.find { it.id == rec.id }
+        if (exists != null && exists.status == TransferStatus.DONE && (rec.kind == TransferKind.TEXT || !exists.localPath.isNullOrBlank())) {
+            return
+        }
+        upsertTransferRecord(rec)
+        if (rec.kind == TransferKind.TEXT) {
+            _state.update { it.copy(transferBanner = "收到电脑复制的文字，点「复制」即可去微信粘贴") }
+            return
+        }
+        // 电脑发来的截图或文件：立即自动流式下载到手机（同名不覆盖，实时向电脑回传进度）
+        startDownloadFromPc(rec)
+    }
+
+    private fun startDownloadFromPc(rec: TransferRecord) {
+        val host = (_state.value.authState as? PairedAuthState.Authorized)?.host ?: run {
+            updateTransferRecord(rec.id) { it.copy(status = TransferStatus.ERROR, error = "当前未配对电脑") }
+            return
+        }
+        val path = rec.downloadPath
+        if (path.isNullOrBlank()) {
+            updateTransferRecord(rec.id) { it.copy(status = TransferStatus.ERROR, error = "缺少电脑端下载地址") }
+            return
+        }
+        markTransferActive(rec.id, true)
+        updateTransferRecord(rec.id) { it.copy(status = TransferStatus.TRANSFERRING, error = null) }
+
+        scope.launch {
+            val desiredName = rec.fileName ?: if (rec.kind == TransferKind.IMAGE) "screenshot_${System.currentTimeMillis()}.png" else "file_${System.currentTimeMillis()}.bin"
+            val result = TransferHttpClient.downloadToUniqueFile(
+                host = host,
+                downloadPath = path,
+                targetDir = transferStore.receiveDir,
+                desiredFileName = desiredName,
+                expectedSize = rec.size,
+                onProgress = { transferred, total ->
+                    scope.launch {
+                        updateTransferRecord(rec.id) { cur ->
+                            cur.copy(
+                                status = TransferStatus.TRANSFERRING,
+                                transferredBytes = transferred,
+                                size = maxOf(cur.size, total)
+                            )
+                        }
+                        lan.sendTransferProgress(rec.id, TransferStatus.TRANSFERRING, transferred, maxOf(rec.size, total))
+                    }
+                }
+            )
+            markTransferActive(rec.id, false)
+            if (result.isSuccess) {
+                val dl = result.getOrThrow()
+                updateTransferRecord(rec.id) { cur ->
+                    cur.copy(
+                        status = TransferStatus.DONE,
+                        fileName = dl.localFile.name,
+                        size = dl.size,
+                        transferredBytes = dl.size,
+                        localPath = dl.localFile.absolutePath,
+                        error = null
+                    )
+                }
+                lan.sendTransferProgress(rec.id, TransferStatus.DONE, dl.size, dl.size)
+                _state.update {
+                    it.copy(
+                        transferBanner = if (rec.kind == TransferKind.IMAGE) {
+                            "已收到电脑图片 ${dl.localFile.name}，可预览、保存相册或分享到微信"
+                        } else {
+                            "已收到电脑文件 ${dl.localFile.name}"
+                        }
+                    )
+                }
+            } else {
+                val err = result.exceptionOrNull()?.message ?: "下载失败"
+                updateTransferRecord(rec.id) { cur ->
+                    cur.copy(status = TransferStatus.ERROR, error = err)
+                }
+                lan.sendTransferProgress(rec.id, TransferStatus.ERROR, rec.transferredBytes, rec.size, err)
+                _state.update { it.copy(transferBanner = "接收 ${rec.fileName ?: "文件"} 失败：$err（可点重试）") }
+            }
+        }
+    }
+
+    /**
+     * 手机 → 电脑：从手机剪贴板发送文字，或系统「分享 → Saydra Link」传入文字。
+     */
+    fun sendTransferTextToPc(text: String, source: String = "clipboard", existingId: String? = null) {
+        val clean = text
+        if (clean.isEmpty()) {
+            _state.update { it.copy(transferBanner = "剪贴板为空，请先复制文字再发送") }
+            return
+        }
+        val id = existingId ?: UUID.randomUUID().toString()
+        val byteLen = clean.toByteArray(Charsets.UTF_8).size.toLong()
+        val host = (_state.value.authState as? PairedAuthState.Authorized)?.host
+        if (host == null) {
+            _state.update { it.copy(transferBanner = "尚未配对电脑，请先扫码配对") }
+            return
+        }
+        val rec = TransferRecord(
+            id = id,
+            direction = TransferDirection.PHONE_TO_PC,
+            kind = TransferKind.TEXT,
+            status = if (lan.isConnected()) TransferStatus.TRANSFERRING else TransferStatus.PENDING,
+            createdAt = System.currentTimeMillis(),
+            text = clean,
+            size = byteLen,
+            transferredBytes = 0L,
+            source = source
+        )
+        upsertTransferRecord(rec)
+
+        if (!lan.isConnected()) {
+            lan.reconnectIfNeeded(host, "transfer_text")
+            _state.update { it.copy(transferBanner = "电脑暂未连上，已加入待发队列并正在重连，连上后自动发送") }
+            return
+        }
+        val sent = lan.sendTransferText(id, clean, source)
+        if (!sent) {
+            updateTransferRecord(id) { it.copy(status = TransferStatus.ERROR, error = "发送失败，连接可能已断开") }
+            _state.update { it.copy(transferBanner = "文字发送失败，可点击重试") }
+        }
+    }
+
+    /**
+     * 手机 → 电脑：通过系统文件选择器或外部 App「分享 → Saydra Link」发送图片/PDF/ZIP/任意文件。
+     */
+    fun sendFilesToPc(uris: List<Uri>, source: String = "manual") {
+        if (uris.isEmpty()) return
+        val host = (_state.value.authState as? PairedAuthState.Authorized)?.host
+        if (host == null) {
+            _state.update { it.copy(mode = AppMode.TRANSFER, transferBanner = "请先配对电脑后再发送文件") }
+            return
+        }
+        if (_state.value.mode != AppMode.TRANSFER) {
+            switchMode(AppMode.TRANSFER)
+        }
+
+        scope.launch {
+            for (uri in uris) {
+                val prepared = prepareOutgoingUri(uri, source)
+                if (prepared.isFailure) {
+                    val msg = prepared.exceptionOrNull()?.message ?: "读取文件失败"
+                    _state.update { it.copy(transferBanner = "无法读取所选文件：$msg") }
+                    continue
+                }
+                val rec = prepared.getOrThrow()
+                upsertTransferRecord(rec)
+                if (lan.isConnected()) {
+                    startUploadToPc(rec)
+                } else {
+                    lan.reconnectIfNeeded(host, "transfer_file")
+                    _state.update { it.copy(transferBanner = "已加入待发队列（${rec.fileName}），正在重连电脑…") }
+                }
+            }
+        }
+    }
+
+    /**
+     * 将系统分享/文件选择器传入的 URI 读取元数据并暂存一份到私有 outgoing 缓存，确保切后台或断线重试绝不因临时 URI 权限过期失败。
+     */
+    private suspend fun prepareOutgoingUri(uri: Uri, source: String): Result<TransferRecord> = withContext(Dispatchers.IO) {
+        runCatching {
+            val resolver = appContext.contentResolver
+            var displayName: String? = null
+            var reportedSize = -1L
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0) displayName = c.getString(nameIdx)
+                    if (sizeIdx >= 0 && !c.isNull(sizeIdx)) reportedSize = c.getLong(sizeIdx)
+                }
+            }
+            val rawMime = resolver.getType(uri)
+            val fallbackExt = when {
+                rawMime == "application/pdf" -> ".pdf"
+                rawMime == "application/zip" -> ".zip"
+                rawMime == "image/png" -> ".png"
+                rawMime == "image/jpeg" -> ".jpg"
+                rawMime?.startsWith("image/") == true -> ".png"
+                else -> ".bin"
+            }
+            val safeName = TransferStore.sanitizeFileName(displayName, "share_${System.currentTimeMillis()}$fallbackExt")
+            val mime = TransferStore.guessMimeType(safeName, rawMime)
+            val kind = if (TransferStore.isImage(mime, safeName)) TransferKind.IMAGE else TransferKind.FILE
+            val id = UUID.randomUUID().toString()
+
+            // 缓存到本地私有目录（<= 80MB 全量拷贝保底重试；超大文件保留 URI 流式读取）
+            var cachedPath: String? = null
+            var actualSize = reportedSize.coerceAtLeast(0L)
+            if (reportedSize <= 80L * 1024L * 1024L) {
+                val staged = File(transferStore.outgoingCacheDir, "${id}_$safeName")
+                resolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(staged).use { out ->
+                        actualSize = input.copyTo(out)
+                    }
+                } ?: error("无法打开所选文件内容")
+                cachedPath = staged.absolutePath
+            }
+
+            TransferRecord(
+                id = id,
+                direction = TransferDirection.PHONE_TO_PC,
+                kind = kind,
+                status = TransferStatus.PENDING,
+                createdAt = System.currentTimeMillis(),
+                fileName = safeName,
+                mimeType = mime,
+                size = actualSize,
+                transferredBytes = 0L,
+                localPath = cachedPath,
+                sourceUri = uri.toString(),
+                source = source
+            )
+        }
+    }
+
+    private fun startUploadToPc(rec: TransferRecord) {
+        val host = (_state.value.authState as? PairedAuthState.Authorized)?.host ?: run {
+            updateTransferRecord(rec.id) { it.copy(status = TransferStatus.ERROR, error = "当前未配对电脑") }
+            return
+        }
+        markTransferActive(rec.id, true)
+        updateTransferRecord(rec.id) { it.copy(status = TransferStatus.TRANSFERRING, error = null) }
+
+        scope.launch {
+            val localFile = rec.localPath?.let { File(it) }?.takeIf { it.exists() }
+            val uri = rec.sourceUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
+            val result = TransferHttpClient.uploadFromUriOrFile(
+                context = appContext,
+                host = host,
+                transferId = rec.id,
+                fileName = rec.fileName ?: "file.bin",
+                mimeType = rec.mimeType ?: "application/octet-stream",
+                totalSize = rec.size,
+                kind = rec.kind,
+                source = rec.source,
+                sourceUri = uri,
+                localFile = localFile,
+                onProgress = { transferred, total ->
+                    scope.launch {
+                        updateTransferRecord(rec.id) { cur ->
+                            cur.copy(
+                                status = TransferStatus.TRANSFERRING,
+                                transferredBytes = transferred,
+                                size = maxOf(cur.size, total)
+                            )
+                        }
+                    }
+                }
+            )
+            markTransferActive(rec.id, false)
+            if (result.isSuccess) {
+                val up = result.getOrThrow()
+                updateTransferRecord(rec.id) { cur ->
+                    cur.copy(
+                        status = TransferStatus.DONE,
+                        size = up.size,
+                        transferredBytes = up.size,
+                        error = null
+                    )
+                }
+                _state.update { it.copy(transferBanner = "已发送 ${up.serverFileName} 到电脑") }
+            } else {
+                val err = result.exceptionOrNull()?.message ?: "上传失败"
+                updateTransferRecord(rec.id) { cur ->
+                    cur.copy(status = TransferStatus.ERROR, error = err)
+                }
+                _state.update { it.copy(transferBanner = "发送 ${rec.fileName ?: "文件"} 失败：$err（可点重试）") }
+            }
+        }
+    }
+
+    private fun autoSendPendingOutgoingTransfers() {
+        val pending = _state.value.transfers.filter {
+            it.direction == TransferDirection.PHONE_TO_PC && it.status == TransferStatus.PENDING
+        }.reversed()
+        for (rec in pending) {
+            if (rec.kind == TransferKind.TEXT && !rec.text.isNullOrEmpty()) {
+                sendTransferTextToPc(rec.text, rec.source, existingId = rec.id)
+            } else if (rec.kind != TransferKind.TEXT) {
+                startUploadToPc(rec)
+            }
+        }
+    }
+
+    fun retryTransfer(id: String) {
+        val rec = _state.value.transfers.find { it.id == id } ?: return
+        if (rec.direction == TransferDirection.PC_TO_PHONE) {
+            if (rec.kind != TransferKind.TEXT) startDownloadFromPc(rec)
+        } else {
+            if (rec.kind == TransferKind.TEXT && !rec.text.isNullOrEmpty()) {
+                sendTransferTextToPc(rec.text, rec.source, existingId = rec.id)
+            } else {
+                startUploadToPc(rec)
+            }
+        }
+    }
+
+    fun saveTransferToPublic(rec: TransferRecord) {
+        val path = rec.localPath ?: return
+        scope.launch(Dispatchers.IO) {
+            val res = transferStore.exportToPublicStorage(
+                localFile = File(path),
+                displayName = rec.fileName ?: File(path).name,
+                mimeType = rec.mimeType ?: "application/octet-stream",
+                asImage = rec.kind == TransferKind.IMAGE
+            )
+            withContext(Dispatchers.Main) {
+                _state.update {
+                    it.copy(
+                        transferBanner = res.getOrElse { e -> "保存失败：${e.message}" }
+                    )
+                }
+            }
+        }
+    }
+
+    fun deleteTransfer(id: String) {
+        val next = _state.value.transfers.filterNot { it.id == id }
+        transferStore.saveAll(next)
+        _state.update { it.copy(transfers = next) }
+    }
+
+    fun clearTransfers() {
+        val kept = _state.value.transfers.filter { activeTransferIds.contains(it.id) }
+        transferStore.saveAll(kept)
+        _state.update { it.copy(transfers = kept, transferBanner = "互传历史已清空") }
+    }
+
+    fun setTransferBanner(msg: String) {
+        _state.update { it.copy(transferBanner = msg) }
+    }
+
+    // ---------- 应用内更新（独立 HTTPS 发布源 + 录音/传文件延后安装）与加密迁移 ----------
+
+    fun openUpdateDialog() {
+        _state.update { it.copy(showUpdateDialog = true, migrationBanner = null) }
+    }
+
+    fun closeUpdateDialog() {
+        _state.update { it.copy(showUpdateDialog = false) }
+    }
+
+    private fun currentBusyReasonForUpdate(): String? {
+        val s = _state.value
+        if (s.micRecording || s.micStarting || s.micWaitingResult) return "正在语音录音"
+        if (s.sysMicStreaming) return "正在使用电脑通用麦克风"
+        if (activeTransferIds.isNotEmpty()) return "正在传输文件"
+        return null
+    }
+
+    fun checkForAppUpdate(silent: Boolean = false) {
+        if (_state.value.updateState is AppUpdateState.Checking || _state.value.updateState is AppUpdateState.Downloading) return
+        if (!silent) _state.update { it.copy(updateState = AppUpdateState.Checking) }
+        scope.launch {
+            val res = AppUpdater.checkLatestRelease()
+            if (res.isSuccess) {
+                val remote = res.getOrThrow()
+                val newer = AppUpdater.isNewer(
+                    currentVersionCode = BuildConfig.VERSION_CODE,
+                    currentVersionName = BuildConfig.VERSION_NAME,
+                    remoteVersionCode = remote.versionCode,
+                    remoteVersionName = remote.versionName
+                )
+                if (newer) {
+                    logDiag("update_available", "remote=${remote.versionName}(${remote.versionCode})")
+                    _state.update { it.copy(updateState = AppUpdateState.Available(remote)) }
+                } else if (!silent) {
+                    _state.update { it.copy(updateState = AppUpdateState.Latest(BuildConfig.VERSION_NAME)) }
+                }
+            } else if (!silent) {
+                val msg = res.exceptionOrNull()?.message ?: "检查更新失败"
+                _state.update { it.copy(updateState = AppUpdateState.Error(msg)) }
+            }
+        }
+    }
+
+    fun downloadAppUpdate() {
+        val cur = _state.value.updateState
+        val release = when (cur) {
+            is AppUpdateState.Available -> cur.release
+            else -> return
+        }
+        _state.update { it.copy(updateState = AppUpdateState.Downloading(release, 0)) }
+        scope.launch {
+            val res = AppUpdater.downloadApk(appContext, release) { pct ->
+                scope.launch {
+                    val st = _state.value.updateState
+                    if (st is AppUpdateState.Downloading && st.percent != pct) {
+                        _state.update { it.copy(updateState = st.copy(percent = pct)) }
+                    }
+                }
+            }
+            if (res.isSuccess) {
+                val apkFile = res.getOrThrow()
+                val busy = currentBusyReasonForUpdate()
+                if (busy != null) {
+                    deferredInstallRequested = true
+                    _state.update {
+                        it.copy(
+                            updateState = AppUpdateState.ReadyToInstall(
+                                release = release,
+                                apkFilePath = apkFile.absolutePath,
+                                deferredReason = "${busy}，已延后安装，结束后将自动提示系统确认安装"
+                            )
+                        )
+                    }
+                } else {
+                    deferredInstallRequested = false
+                    _state.update {
+                        it.copy(updateState = AppUpdateState.ReadyToInstall(release, apkFile.absolutePath))
+                    }
+                    onRequestInstallApk?.invoke(apkFile)
+                }
+            } else {
+                val msg = res.exceptionOrNull()?.message ?: "下载安装包失败"
+                _state.update { it.copy(updateState = AppUpdateState.Error(msg)) }
+            }
+        }
+    }
+
+    fun requestInstallDownloadedUpdate() {
+        val cur = _state.value.updateState as? AppUpdateState.ReadyToInstall ?: return
+        val busy = currentBusyReasonForUpdate()
+        if (busy != null) {
+            deferredInstallRequested = true
+            _state.update {
+                it.copy(updateState = cur.copy(deferredReason = "${busy}，已延后安装，结束后将自动继续"))
+            }
+            return
+        }
+        val apkFile = File(cur.apkFilePath)
+        if (!apkFile.exists()) {
+            _state.update { it.copy(updateState = AppUpdateState.Available(cur.release)) }
+            return
+        }
+        deferredInstallRequested = false
+        _state.update { it.copy(updateState = cur.copy(deferredReason = null)) }
+        onRequestInstallApk?.invoke(apkFile)
+    }
+
+    private fun checkDeferredUpdateInstall() {
+        val cur = _state.value.updateState as? AppUpdateState.ReadyToInstall ?: return
+        if (currentBusyReasonForUpdate() != null) return
+        if (deferredInstallRequested) {
+            deferredInstallRequested = false
+            val apkFile = File(cur.apkFilePath)
+            _state.update { it.copy(updateState = cur.copy(deferredReason = null)) }
+            if (apkFile.exists()) {
+                onRequestInstallApk?.invoke(apkFile)
+            }
+        } else if (cur.deferredReason != null) {
+            _state.update { it.copy(updateState = cur.copy(deferredReason = null)) }
+        }
+    }
+
+    /**
+     * 导出加密迁移包（供切换正式签名或换机时完整保留配对与草稿）。
+     */
+    fun exportMigrationBundle(passphrase: String): Result<String> {
+        val s = _state.value
+        val snapshot = MigrationBackup.Snapshot(
+            host = s.pairedHost,
+            draftText = s.draftText,
+            draftMsgId = s.draftMsgId,
+            micRefineMode = s.micRefineMode,
+            textRefineMode = s.textRefineMode
+        )
+        return runCatching { MigrationBackup.exportEncrypted(snapshot, passphrase) }
+    }
+
+    /**
+     * 导入加密迁移包并立即恢复配对电脑、未发草稿与润色偏好，随后自动重连电脑（无需重新扫码）。
+     */
+    fun importMigrationBundle(rawJson: String, passphrase: String): Result<String> {
+        return runCatching {
+            val snap = MigrationBackup.importEncrypted(rawJson, passphrase)
+            if (snap.draftText.isNotEmpty()) {
+                draftStore.updateText(snap.draftText)
+            }
+            val restoredHost = snap.host
+            if (restoredHost != null) {
+                pairingStore.save(restoredHost)
+            }
+            val freshDraft = draftStore.load()
+            _state.update {
+                it.copy(
+                    authState = if (restoredHost != null) PairedAuthState.Authorized(restoredHost) else it.authState,
+                    draftText = freshDraft.text,
+                    draftMsgId = freshDraft.msgId,
+                    micRefineMode = snap.micRefineMode,
+                    textRefineMode = snap.textRefineMode,
+                    showPairingDialog = false,
+                    migrationBanner = if (restoredHost != null) {
+                        "已恢复配对电脑「${restoredHost.pcName}」及草稿设置，正在自动重连（无需重新扫码）"
+                    } else {
+                        "已恢复草稿与偏好设置"
+                    }
+                )
+            }
+            if (restoredHost != null) {
+                lan.connect(restoredHost, "migration_import")
+            }
+            "恢复成功"
+        }.onFailure { err ->
+            _state.update { it.copy(migrationBanner = "导入失败：${err.message}") }
+        }
+    }
+
+    fun setMigrationBanner(msg: String) {
+        _state.update { it.copy(migrationBanner = msg) }
     }
 
     fun release() {

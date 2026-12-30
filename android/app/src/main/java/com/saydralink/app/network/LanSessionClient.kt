@@ -7,6 +7,10 @@ import com.saydralink.app.data.DisconnectCategory
 import com.saydralink.app.data.PairedHost
 import com.saydralink.app.data.PcHelloState
 import com.saydralink.app.data.TextSendResult
+import com.saydralink.app.data.TransferDirection
+import com.saydralink.app.data.TransferKind
+import com.saydralink.app.data.TransferRecord
+import com.saydralink.app.data.TransferStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -75,6 +79,12 @@ class LanSessionClient(
 
     private val _disconnectedEvents = MutableSharedFlow<Pair<DisconnectCategory, String>>(extraBufferCapacity = 8)
     val disconnectedEvents: SharedFlow<Pair<DisconnectCategory, String>> = _disconnectedEvents.asSharedFlow()
+
+    private val _incomingTransfers = MutableSharedFlow<TransferRecord>(extraBufferCapacity = 32)
+    val incomingTransfers: SharedFlow<TransferRecord> = _incomingTransfers.asSharedFlow()
+
+    private val _transferAcks = MutableSharedFlow<Triple<String, String, String?>>(extraBufferCapacity = 32)
+    val transferAcks: SharedFlow<Triple<String, String, String?>> = _transferAcks.asSharedFlow()
 
     @Volatile private var host: PairedHost? = null
     @Volatile private var client: OkHttpClient? = null
@@ -314,7 +324,9 @@ class LanSessionClient(
                     virtualMicSinkLabel = json.optString("virtualMicSinkLabel", ""),
                     virtualMicInputLabel = json.optString("virtualMicInputLabel", ""),
                     refineReady = json.optBoolean("refineReady", false),
-                    refineModelLabel = json.optString("refineModelLabel", "")
+                    refineModelLabel = json.optString("refineModelLabel", ""),
+                    transferSupported = json.optBoolean("transferSupported", false),
+                    clipboardSyncEnabled = json.optBoolean("clipboardSyncEnabled", false)
                 )
             }
             "audio.rejected" -> {
@@ -356,6 +368,36 @@ class LanSessionClient(
             "remote.trigger" -> {
                 val action = json.optString("action")
                 if (action.isNotBlank()) _remoteTriggers.tryEmit(action)
+            }
+            "transfer.item" -> {
+                val it = json.optJSONObject("item") ?: return
+                val kind = when (it.optString("kind")) {
+                    "text" -> TransferKind.TEXT
+                    "image" -> TransferKind.IMAGE
+                    else -> TransferKind.FILE
+                }
+                val rec = TransferRecord(
+                    id = it.optString("id"),
+                    direction = TransferDirection.PC_TO_PHONE,
+                    kind = kind,
+                    status = if (kind == TransferKind.TEXT) TransferStatus.DONE else TransferStatus.PENDING,
+                    createdAt = it.optLong("createdAt", System.currentTimeMillis()),
+                    text = if (it.has("text") && !it.isNull("text")) it.optString("text") else null,
+                    fileName = it.optString("fileName").takeIf { s -> s.isNotBlank() },
+                    mimeType = it.optString("mimeType").takeIf { s -> s.isNotBlank() },
+                    size = it.optLong("size", 0L),
+                    transferredBytes = if (kind == TransferKind.TEXT) it.optLong("size", 0L) else 0L,
+                    downloadPath = it.optString("downloadPath").takeIf { s -> s.isNotBlank() },
+                    previewDataUrl = it.optString("previewDataUrl").takeIf { s -> s.isNotBlank() },
+                    source = it.optString("source", "clipboard")
+                )
+                if (rec.id.isNotBlank()) _incomingTransfers.tryEmit(rec)
+            }
+            "transfer.ack" -> {
+                val id = json.optString("id")
+                val status = json.optString("status")
+                val error = if (json.isNull("error")) null else json.optString("error").takeIf { s -> s.isNotBlank() }
+                if (id.isNotBlank()) _transferAcks.tryEmit(Triple(id, status, error))
             }
         }
     }
@@ -429,6 +471,37 @@ class LanSessionClient(
             put("text", text)
             put("refine", refine)
             put("createdAt", System.currentTimeMillis())
+        }
+        return ws.send(obj.toString())
+    }
+
+    fun sendTransferText(id: String, text: String, source: String = "clipboard"): Boolean {
+        val ws = webSocket ?: return false
+        val obj = JSONObject().apply {
+            put("type", "transfer.text")
+            put("id", id)
+            put("text", text)
+            put("source", source)
+            put("createdAt", System.currentTimeMillis())
+        }
+        return ws.send(obj.toString())
+    }
+
+    fun sendTransferProgress(
+        id: String,
+        status: TransferStatus,
+        transferredBytes: Long,
+        totalBytes: Long,
+        error: String? = null
+    ): Boolean {
+        val ws = webSocket ?: return false
+        val obj = JSONObject().apply {
+            put("type", "transfer.progress")
+            put("id", id)
+            put("status", status.wireValue)
+            put("transferredBytes", transferredBytes)
+            put("totalBytes", totalBytes)
+            if (!error.isNullOrBlank()) put("error", error)
         }
         return ws.send(obj.toString())
     }

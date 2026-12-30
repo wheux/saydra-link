@@ -1,8 +1,10 @@
 // 局域网安全互联服务端：HTTPS (TLS 1.3 配对接口) + WSS (双模式复用长连接)
 // 无 Electron 强依赖（通过构造参数注入 dataDir / codec / callbacks），便于全链路自动化测试。
+import { createReadStream } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createServer, type Server as HttpsServer } from 'node:https'
 import { hostname, networkInterfaces } from 'node:os'
+import { join } from 'node:path'
 import type { Duplex } from 'node:stream'
 import { WebSocket, WebSocketServer } from 'ws'
 import {
@@ -14,12 +16,17 @@ import {
   type LanNetworkInterface,
   type LanStatus,
   type PhoneMode,
+  type TransferItem,
+  type TransferKind,
+  type TransferSource,
+  type TransferState,
   type VirtualMicState
 } from '../../shared/lan-types'
 import { loadOrCreateServerCert, type SecretCodec, type ServerCertBundle } from './certs'
 import { LanDiscoveryResponder } from './discovery'
 import { PairingManager, type StoredPairedDevice } from './pairing'
 import { PhoneAudioSessionManager, type FinishedPhoneAudio } from './phone-source'
+import { TransferStore } from './transfer-store'
 import {
   decodeAudioFrame,
   IdempotencyCache,
@@ -33,7 +40,9 @@ import {
   type AudioStartMsg,
   type ClientControlMsg,
   type TextAckPayload,
-  type TextSendMsg
+  type TextSendMsg,
+  type TransferProgressMsg,
+  type TransferTextMsg
 } from './protocol'
 
 const HEARTBEAT_INTERVAL_MS = 10_000
@@ -65,10 +74,14 @@ export interface LanServerCallbacks {
   onTextSend: (msg: TextSendMsg, device: StoredPairedDevice) => Promise<TextAckPayload>
   onStatusChanged?: (status: LanStatus) => void
   onAudioLevel?: (level: number) => void
+  onTransferStateChanged?: (state: TransferState) => void
+  onTransferReceived?: (item: TransferItem) => void
 }
 
 export interface LanServerOptions {
   dataDir: string
+  transferReceiveDir?: string
+  clipboardSyncEnabled?: boolean
   preferredPort?: number
   discoveryPort?: number // 局域网 UDP 同身份发现端口（默认 48766，传 0 可禁用或使用随机端口）
   enableDiscovery?: boolean // 默认 true（单测中若无需 UDP 广播可显式关闭）
@@ -191,6 +204,7 @@ function writeJson(res: ServerResponse, status: number, body: unknown): void {
 export class LanBridgeServer {
   private readonly cert: ServerCertBundle
   private readonly pairing: PairingManager
+  private readonly transfers: TransferStore
   private readonly discovery: LanDiscoveryResponder | null
   private readonly audioSessions = new PhoneAudioSessionManager()
   private readonly audioResults = new IdempotencyCache<AudioResultPayload>(200)
@@ -218,6 +232,12 @@ export class LanBridgeServer {
   constructor(private readonly opts: LanServerOptions) {
     this.cert = loadOrCreateServerCert(opts.dataDir, opts.codec)
     this.pairing = new PairingManager(opts.dataDir, opts.pairingTtlMs)
+    this.transfers = new TransferStore({
+      dataDir: opts.dataDir,
+      receiveDir: opts.transferReceiveDir ?? join(opts.dataDir, 'transfers', 'received'),
+      clipboardSyncEnabled: Boolean(opts.clipboardSyncEnabled),
+      onStateChanged: (st) => this.opts.callbacks.onTransferStateChanged?.(st)
+    })
     this.port = opts.preferredPort ?? DEFAULT_LAN_PORT
     this.bindAddress = this.resolveBindAddress(opts.host)
     this.discovery =
@@ -274,6 +294,121 @@ export class LanBridgeServer {
 
   get isPhoneRecording(): boolean {
     return this.audioSessions.isRecording
+  }
+
+  get hasActiveTransfers(): boolean {
+    return this.transfers.activeCount > 0
+  }
+
+  getTransferState(): TransferState {
+    return this.transfers.getState()
+  }
+
+  getTransferReceiveDir(): string {
+    return this.transfers.getReceiveDir()
+  }
+
+  getTransferItem(id: string): TransferItem | null {
+    return this.transfers.getItem(id)
+  }
+
+  setClipboardSyncEnabled(enabled: boolean): TransferState {
+    const st = this.transfers.setClipboardSyncEnabled(enabled)
+    this.pushHelloState()
+    return st
+  }
+
+  deleteTransferItem(id: string): boolean {
+    return this.transfers.deleteItem(id)
+  }
+
+  clearTransferHistory(): void {
+    this.transfers.clearHistory()
+  }
+
+  /**
+   * 电脑 → 手机发送文字（剪贴板同步或手动发送）；仅发送给当前已连接且已配对设备。
+   */
+  sendTransferTextToPhone(text: string, source: TransferSource = 'clipboard'): TransferItem {
+    if (!this.isPhoneConnected || !this.activeDevice || !this.activeWs) {
+      throw new Error('当前没有已连接的已配对手机，请先保持手机在线')
+    }
+    const item = this.transfers.createPcTextItem({
+      text,
+      source,
+      deviceId: this.activeDevice.id,
+      deviceName: this.activeDevice.name
+    })
+    this.pushTransferOfferToWs(this.activeWs, item)
+    return item
+  }
+
+  /**
+   * 电脑 → 手机发送剪贴板截图（PNG 原图存入 outgoing 供手机流式下载，WSS 附带轻缩略图秒开）。
+   */
+  sendTransferClipboardImageToPhone(pngBuffer: Buffer, previewDataUrl?: string): TransferItem {
+    if (!this.isPhoneConnected || !this.activeDevice || !this.activeWs) {
+      throw new Error('当前没有已连接的已配对手机，请先保持手机在线')
+    }
+    const item = this.transfers.createPcClipboardImageItem({
+      pngBuffer,
+      previewDataUrl,
+      deviceId: this.activeDevice.id,
+      deviceName: this.activeDevice.name
+    })
+    this.pushTransferOfferToWs(this.activeWs, item)
+    return item
+  }
+
+  /**
+   * 电脑 → 手机发送本地文件（图片 / PDF / ZIP / 任意文件）；只发给已配对的在线设备。
+   */
+  sendTransferFileToPhone(filePath: string, previewDataUrl?: string): TransferItem {
+    if (!this.isPhoneConnected || !this.activeDevice || !this.activeWs) {
+      throw new Error('当前没有已连接的已配对手机，请先保持手机在线')
+    }
+    const item = this.transfers.createPcFileItem({
+      filePath,
+      previewDataUrl,
+      deviceId: this.activeDevice.id,
+      deviceName: this.activeDevice.name,
+      source: 'manual'
+    })
+    this.pushTransferOfferToWs(this.activeWs, item)
+    return item
+  }
+
+  /**
+   * 重试一条电脑 → 手机的发送任务（失败或断线后可一键重发，复用原文件不重新选择）。
+   */
+  retryTransferItem(id: string): TransferItem {
+    if (!this.isPhoneConnected || !this.activeDevice || !this.activeWs) {
+      throw new Error('当前没有已连接的已配对手机，请先保持手机在线')
+    }
+    const item = this.transfers.prepareRetryPcItem(id, this.activeDevice.id, this.activeDevice.name)
+    if (!item) throw new Error('找不到对应的电脑端发送任务')
+    this.pushTransferOfferToWs(this.activeWs, item)
+    return item
+  }
+
+  private pushTransferOfferToWs(ws: WebSocket, item: TransferItem): void {
+    this.sendJson(ws, {
+      type: 'transfer.item',
+      item: {
+        id: item.id,
+        direction: item.direction,
+        kind: item.kind,
+        status: item.status,
+        createdAt: item.createdAt,
+        text: item.text,
+        fileName: item.fileName,
+        mimeType: item.mimeType,
+        size: item.size,
+        previewDataUrl: item.previewDataUrl,
+        source: item.source,
+        downloadPath: item.kind === 'text' ? undefined : `/api/v1/transfer/download/${encodeURIComponent(item.id)}`
+      }
+    })
   }
 
   async setBindAddress(ip: string): Promise<void> {
@@ -447,6 +582,8 @@ export class LanBridgeServer {
       serverId: this.cert.serverId,
       pcName: hostname(),
       protocolVersion: PROTOCOL_VERSION,
+      transferSupported: true,
+      clipboardSyncEnabled: this.transfers.isClipboardSyncEnabled,
       ...state
     })
   }
@@ -511,7 +648,25 @@ export class LanBridgeServer {
     }
   }
 
-  // ---------- HTTP 路由（配对与证书核对） ----------
+  // ---------- HTTP 路由（配对、证书核对与已配对设备流式文件互传） ----------
+
+  private authenticateHttpRequest(
+    req: IncomingMessage,
+    res: ServerResponse
+  ): StoredPairedDevice | null {
+    const auth = String(req.headers.authorization ?? '')
+    const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : ''
+    const deviceId = String(req.headers['x-device-id'] ?? '').trim()
+    const authRes = this.pairing.authenticateDetailed(deviceId, token)
+    if (!authRes.ok) {
+      const status = authRes.reason === 'revoked' ? 403 : 401
+      res.setHeader('X-Saydra-Auth-Reason', authRes.reason)
+      res.setHeader('X-Saydra-Server-Id', this.cert.serverId)
+      writeJson(res, status, { error: authRes.reason === 'revoked' ? '设备授权已被撤销' : '未授权的设备' })
+      return null
+    }
+    return authRes.device
+  }
 
   private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = req.url?.split('?')[0] ?? '/'
@@ -552,6 +707,115 @@ export class LanBridgeServer {
       } catch (err) {
         return writeJson(res, 400, { error: err instanceof Error ? err.message : '请求解析失败' })
       }
+    }
+
+    // 手机 → 电脑流式文件/图片上传（仅允许已配对设备，同名文件不覆盖）
+    if (req.method === 'POST' && url === '/api/v1/transfer/upload') {
+      const device = this.authenticateHttpRequest(req, res)
+      if (!device) return
+      const transferId = String(req.headers['x-transfer-id'] ?? '').trim()
+      const rawNameHeader = String(req.headers['x-file-name'] ?? '').trim()
+      let rawFileName = 'file.bin'
+      if (rawNameHeader) {
+        try {
+          rawFileName = decodeURIComponent(rawNameHeader)
+        } catch {
+          rawFileName = rawNameHeader
+        }
+      }
+      const mimeType = String(req.headers['x-mime-type'] ?? req.headers['content-type'] ?? '').trim()
+      const expectedSize = Number(req.headers['x-file-size'] ?? req.headers['content-length'] ?? 0) || 0
+      const kindHeader = String(req.headers['x-transfer-kind'] ?? '').trim()
+      const kindHint: TransferKind | undefined =
+        kindHeader === 'image' ? 'image' : kindHeader === 'file' ? 'file' : undefined
+      const sourceHeader = String(req.headers['x-transfer-source'] ?? '').trim()
+      const source: TransferSource =
+        sourceHeader === 'share' ? 'share' : sourceHeader === 'clipboard' ? 'clipboard' : 'manual'
+
+      try {
+        const { item, duplicate } = await this.transfers.receiveUploadStream({
+          id: transferId,
+          rawFileName,
+          mimeType,
+          expectedSize,
+          kindHint,
+          source,
+          deviceId: device.id,
+          deviceName: device.name,
+          stream: req
+        })
+        if (!duplicate) this.opts.callbacks.onTransferReceived?.(item)
+        return writeJson(res, 200, {
+          ok: true,
+          duplicate,
+          id: item.id,
+          fileName: item.fileName,
+          size: item.size,
+          mimeType: item.mimeType,
+          kind: item.kind
+        })
+      } catch (err) {
+        return writeJson(res, 400, {
+          ok: false,
+          error: err instanceof Error ? err.message : '文件接收失败'
+        })
+      }
+    }
+
+    // 电脑 → 手机流式文件/截图下载（仅允许已配对设备，严禁任意路径读取）
+    if (req.method === 'GET' && url.startsWith('/api/v1/transfer/download/')) {
+      const device = this.authenticateHttpRequest(req, res)
+      if (!device) return
+      const id = decodeURIComponent(url.slice('/api/v1/transfer/download/'.length)).trim()
+      if (!id || id.includes('/') || id.includes('\\')) {
+        return writeJson(res, 400, { error: '无效的文件标识' })
+      }
+      const found = this.transfers.resolveDownloadableItem(id)
+      if (!found) {
+        return writeJson(res, 404, { error: '文件不存在或已失效' })
+      }
+
+      this.transfers.markPcDownloadStarted(id)
+      res.writeHead(200, {
+        'Content-Type': found.mimeType,
+        'Content-Length': found.size,
+        'X-File-Name': encodeURIComponent(found.fileName),
+        'X-Transfer-Id': id,
+        'Cache-Control': 'no-store'
+      })
+
+      let sent = 0
+      let lastEmit = 0
+      let finalized = false
+      const rs = createReadStream(found.filePath)
+      const finish = (ok: boolean, err?: string) => {
+        if (finalized) return
+        finalized = true
+        this.transfers.markPcDownloadEnded(id, ok, sent, err)
+      }
+      rs.on('data', (chunk: Buffer | string) => {
+        sent += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length
+        const now = Date.now()
+        if (now - lastEmit >= 120) {
+          lastEmit = now
+          this.transfers.updateProgress(id, { transferredBytes: sent, status: 'transferring' }, false)
+        }
+      })
+      rs.on('error', (err) => {
+        finish(false, err.message)
+        try {
+          res.destroy(err)
+        } catch {}
+      })
+      res.on('finish', () => finish(true))
+      res.on('close', () => {
+        if (!res.writableEnded) {
+          rs.destroy()
+          finish(false, '手机端下载中断')
+        }
+      })
+      rs.pipe(res)
+      return
     }
 
     writeJson(res, 404, { error: 'Not Found' })
@@ -713,13 +977,13 @@ export class LanBridgeServer {
         return
 
       case 'mode.state':
-        if (msg.mode === 'mic' || msg.mode === 'system_mic' || msg.mode === 'text') {
-          // 切走模式时若仍有活跃音频会话，服务端也兜底立即清空残余缓冲
+        if (msg.mode === 'mic' || msg.mode === 'system_mic' || msg.mode === 'text' || msg.mode === 'transfer') {
+          // 切走模式时若仍有活跃音频会话，服务端也兜底立即清空残余缓冲（注：切到互传页不影响电脑通用麦克风后台收音）
           if (this.audioSessions.isRecording) {
             const curPurpose = this.audioSessions.currentPurpose
             const mismatch =
               (curPurpose === 'dictate' && msg.mode !== 'mic') ||
-              (curPurpose === 'system_mic' && msg.mode !== 'system_mic')
+              (curPurpose === 'system_mic' && msg.mode !== 'system_mic' && msg.mode !== 'transfer')
             if (mismatch) {
               const aborted = this.audioSessions.abort()
               if (aborted) {
@@ -731,6 +995,14 @@ export class LanBridgeServer {
           this.activeMode = msg.mode
           this.emitStatus()
         }
+        return
+
+      case 'transfer.text':
+        this.onTransferText(ws, device, msg)
+        return
+
+      case 'transfer.progress':
+        this.onTransferProgress(msg)
         return
 
       case 'audio.start':
@@ -930,6 +1202,40 @@ export class LanBridgeServer {
     this.textProcessing.set(msgId, promise)
     const ack = await promise
     if (ws.readyState === WebSocket.OPEN) this.sendJson(ws, ack)
+  }
+
+  private onTransferText(ws: WebSocket, device: StoredPairedDevice, msg: TransferTextMsg): void {
+    const id = String(msg.id ?? '').trim()
+    const text = typeof msg.text === 'string' ? msg.text : ''
+    if (!id || !text) {
+      this.sendJson(ws, { type: 'transfer.ack', id, status: 'error', error: '文本为空或缺少标识' })
+      return
+    }
+    const { item, duplicate } = this.transfers.recordPhoneTextItem({
+      id,
+      text,
+      source: msg.source ?? 'clipboard',
+      deviceId: device.id,
+      deviceName: device.name,
+      createdAt: msg.createdAt
+    })
+    if (!duplicate) this.opts.callbacks.onTransferReceived?.(item)
+    this.sendJson(ws, { type: 'transfer.ack', id: item.id, status: 'done', duplicate })
+  }
+
+  private onTransferProgress(msg: TransferProgressMsg): void {
+    const id = String(msg.id ?? '').trim()
+    if (!id) return
+    this.transfers.updateProgress(
+      id,
+      {
+        status: msg.status,
+        transferredBytes: msg.transferredBytes,
+        size: msg.totalBytes,
+        error: msg.error
+      },
+      msg.status === 'done' || msg.status === 'error'
+    )
   }
 
   private sendJson(ws: WebSocket, payload: unknown): void {

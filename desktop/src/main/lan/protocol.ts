@@ -1,5 +1,5 @@
 // 局域网三模式互联二进制音频帧编解码、PCM 转换、内存 WAV 封装与幂等缓存（无 Electron 依赖，可直接单测）
-import type { AudioPurpose, PhoneMode, RefineMode } from '../../shared/lan-types'
+import type { AudioPurpose, PhoneMode, RefineMode, TransferSource, TransferStatus } from '../../shared/lan-types'
 
 export const PROTOCOL_VERSION = 1
 export const AUDIO_MAGIC = 0x534c // "SL"
@@ -55,6 +55,23 @@ export interface PingMsg {
   ts?: number
 }
 
+export interface TransferTextMsg {
+  type: 'transfer.text'
+  id: string
+  text: string
+  source?: TransferSource
+  createdAt?: number
+}
+
+export interface TransferProgressMsg {
+  type: 'transfer.progress'
+  id: string
+  status: TransferStatus
+  transferredBytes?: number
+  totalBytes?: number
+  error?: string
+}
+
 export type ClientControlMsg =
   | AudioStartMsg
   | AudioEndMsg
@@ -62,6 +79,8 @@ export type ClientControlMsg =
   | TextSendMsg
   | ModeStateMsg
   | PingMsg
+  | TransferTextMsg
+  | TransferProgressMsg
 
 export interface AudioResultPayload {
   type: 'audio.result'

@@ -72,6 +72,7 @@ interface Schema {
   vmicSinkDeviceId: string // 电脑通用麦克风写入的虚拟播放端 deviceId（如 VB-CABLE Input）
   vmicSinkLabel: string // 选定虚拟播放端名称
   vmicMuted: boolean // 电脑通用麦克风电脑端快速静音开关
+  clipboardSyncEnabled: boolean // 电脑剪贴板 → 手机同步开关（开启后自动同步新复制的文字和截图）
   lastRunVersion: string // a different version on start means it was just updated
   mutedByApp: boolean // we muted the speakers; undo it after a crash
 }
@@ -111,13 +112,14 @@ const createStore = () => {
       pasteMissedAlert: true,
       livePreview: true,
       whisperReference: false,
-      autoUpdate: false,
+      autoUpdate: true,
       cloudRefineEnabled: false,
       lanEnabled: false,
       lanBindAddress: '',
       vmicSinkDeviceId: '',
       vmicSinkLabel: '',
       vmicMuted: false,
+      clipboardSyncEnabled: false,
       lastRunVersion: '',
       mutedByApp: false
     }
@@ -300,6 +302,8 @@ export const setVmicSink = (deviceId: string, label: string): void => {
   store().set('vmicSinkLabel', label)
 }
 export const setVmicMuted = (muted: boolean): void => store().set('vmicMuted', muted)
+export const getClipboardSyncEnabled = (): boolean => store().get('clipboardSyncEnabled')
+export const setClipboardSyncEnabled = (on: boolean): void => store().set('clipboardSyncEnabled', Boolean(on))
 export const getLastRunVersion = (): string => store().get('lastRunVersion')
 export const setLastRunVersion = (v: string) => store().set('lastRunVersion', v)
 export const getMutedByApp = (): boolean => store().get('mutedByApp')
@@ -371,7 +375,8 @@ export function getPublicSettings(): PublicSettings {
     lanBindAddress: store().get('lanBindAddress'),
     vmicSinkDeviceId: store().get('vmicSinkDeviceId'),
     vmicSinkLabel: store().get('vmicSinkLabel'),
-    vmicMuted: store().get('vmicMuted')
+    vmicMuted: store().get('vmicMuted'),
+    clipboardSyncEnabled: store().get('clipboardSyncEnabled')
   }
 }
 
@@ -511,6 +516,7 @@ export function saveSettings(input: SettingsInput): void {
   if (input.vmicSinkDeviceId !== undefined) store().set('vmicSinkDeviceId', input.vmicSinkDeviceId)
   if (input.vmicSinkLabel !== undefined) store().set('vmicSinkLabel', input.vmicSinkLabel)
   if (input.vmicMuted !== undefined) store().set('vmicMuted', input.vmicMuted)
+  if (input.clipboardSyncEnabled !== undefined) store().set('clipboardSyncEnabled', Boolean(input.clipboardSyncEnabled))
   if (input.translationLanguages) {
     const before = getTranslationLanguages()
     const codes = [...new Set(input.translationLanguages)].filter((c) => findLanguage(c)).slice(0, MAX_TRANSLATE_LANGUAGES)

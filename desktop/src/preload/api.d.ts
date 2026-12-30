@@ -29,7 +29,13 @@ import type {
   VoiceStats
 } from '../shared/types'
 
-import type { ActivePairingSession, LanStatus, VirtualAudioDeviceInfo } from '../shared/lan-types'
+import type {
+  ActivePairingSession,
+  LanStatus,
+  TransferItem,
+  TransferState,
+  VirtualAudioDeviceInfo
+} from '../shared/lan-types'
 import type { LiveText } from '../shared/live-text'
 
 type Result = { ok: boolean; message: string }
@@ -120,6 +126,21 @@ declare global {
       onVmicMuted(cb: (muted: boolean) => void): void
       sendVmicStats(stats: { bufferMs: number; underruns: number; overruns: number; error?: string }): void
       sendVmicDevices(devices: VirtualAudioDeviceInfo[]): void
+      // 剪贴板与文件双向互传
+      transferGetState(): Promise<TransferState | null>
+      onTransferState(cb: (s: TransferState) => void): void
+      transferSetClipboardSync(enabled: boolean): Promise<TransferState | null>
+      transferSendText(text: string): Promise<TransferItem>
+      transferSendFiles(filePaths: string[]): Promise<TransferItem[]>
+      transferPickAndSendFiles(): Promise<TransferItem[]>
+      transferRetryItem(id: string): Promise<TransferItem>
+      transferDeleteItem(id: string): Promise<boolean>
+      transferClearItems(): Promise<void>
+      transferCopyItemText(text: string): Promise<void>
+      transferOpenFile(id: string): Promise<Result>
+      transferRevealFile(id: string): Promise<Result>
+      transferOpenReceiveDir(): Promise<void>
+      transferReadImagePreview(id: string): Promise<string | null>
     }
   }
 }
