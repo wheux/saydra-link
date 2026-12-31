@@ -197,11 +197,11 @@ public final class SystemMicController: ObservableObject {
     public init(
         lanManager: LanConnectionManager,
         diagnostics: DiagnosticStore,
-        arbiter: AudioCaptureArbiter = AudioCaptureArbiter()
+        arbiter: AudioCaptureArbiter? = nil
     ) {
         self.lanManager = lanManager
         self.diagnostics = diagnostics
-        self.arbiter = arbiter
+        self.arbiter = arbiter ?? AudioCaptureArbiter()
         self.autoResumeWithin30sEnabled = UserDefaults.standard.bool(forKey: "saydra.mic.autoResume30s")
         refreshInputRouteLabel()
         bindLanCallbacks()
