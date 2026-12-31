@@ -5,7 +5,7 @@ import type { AppInfo, Appearance, UpdateState } from '../../../shared/hub'
 import { IS_MAC, type Shortcut, type ShortcutBindings } from '../../../shared/keys'
 import { PHONE_MIC_ID } from '../../../shared/lan-types'
 import type { AsrEngine, BailianAsrModel, CustomServicePublic, PublicSettings } from '../../../shared/types'
-import { Button, Icon, IconButton, Segmented, Switch, type IconName } from '../ui'
+import { Button, Icon, IconButton, Segmented, Switch, useToast, type IconName } from '../ui'
 import { MicModal, Row, Section, ShortcutInput, TranslationLanguages } from './Controls'
 import { PhoneLinkPanel } from './PhoneLinkPanel'
 import { SubjectSpeechSettings } from './SubjectSpeechSettings'
@@ -21,6 +21,104 @@ const MENU: { key: SettingsPage; label: string; icon: IconName }[] = [
   { key: 'models', label: '模型服务', icon: 'model' },
   { key: 'about', label: '关于', icon: 'info' }
 ]
+
+function StorageLocationsRows() {
+  const toast = useToast()
+  const [info, setInfo] = useState<AppInfo | null>(null)
+  const [receiveDir, setReceiveDir] = useState('')
+  const [defaultReceiveDir, setDefaultReceiveDir] = useState('')
+
+  const loadPaths = () => {
+    void window.rea.appInfo().then(setInfo)
+    void window.rea.transferGetState().then((st) => {
+      if (st) {
+        setReceiveDir(st.receiveDir || '')
+        setDefaultReceiveDir(st.defaultReceiveDir || '')
+      }
+    })
+  }
+  useEffect(loadPaths, [])
+
+  const isCustomReceive = Boolean(
+    receiveDir && defaultReceiveDir && receiveDir.toLowerCase() !== defaultReceiveDir.toLowerCase()
+  )
+
+  const onChooseReceiveDir = async () => {
+    const res = await window.rea.transferChooseReceiveDir()
+    if (!res.ok) return toast(res.message || '更改保存位置失败', 'err')
+    if (!res.canceled) {
+      loadPaths()
+      toast(`手机传文件将保存到：${res.state?.receiveDir ?? '所选目录'}`, 'ok')
+    }
+  }
+
+  const onResetReceiveDir = async () => {
+    const updated = await window.rea.transferResetReceiveDir()
+    loadPaths()
+    toast(`已恢复默认接收目录：${updated?.receiveDir ?? defaultReceiveDir}`, 'ok')
+  }
+
+  const onChooseDataDir = async () => {
+    const res = await window.rea.chooseDataDir()
+    if (!res.ok) return toast(res.message || '更改数据位置失败', 'err')
+    if (!res.canceled && res.message) toast(res.message, 'ok')
+  }
+
+  const onResetDataDir = async () => {
+    const res = await window.rea.resetDataDir()
+    if (!res.ok) return toast(res.message || '恢复默认数据位置失败', 'err')
+    if (res.message) toast(res.message, 'ok')
+  }
+
+  return (
+    <>
+      <Row
+        title="手机传文件保存位置"
+        description={receiveDir || '默认：下载\\SaydraLink'}
+        top
+      >
+        <div class="v05-row">
+          <Button variant="outline" size="sm" onClick={() => void onChooseReceiveDir()}>
+            更改位置
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => void window.rea.transferOpenReceiveDir()}>
+            打开
+          </Button>
+          {isCustomReceive && (
+            <Button variant="ghost" size="sm" onClick={() => void onResetReceiveDir()}>
+              恢复默认
+            </Button>
+          )}
+        </div>
+      </Row>
+      <Row
+        title="本地数据位置"
+        description={
+          info
+            ? `${info.dataDir}${info.isPortable ? '（便携模式：数据随便携文件夹移动）' : '（更改时自动迁移设置/配对/词典/历史并重启生效，保留旧目录备份）'}`
+            : ''
+        }
+        top
+      >
+        <div class="v05-row">
+          {!info?.isPortable && (
+            <Button variant="outline" size="sm" onClick={() => void onChooseDataDir()}>
+              更改位置
+            </Button>
+          )}
+          <Button variant="outline" size="sm" onClick={() => void window.rea.openDataDir()}>
+            打开
+          </Button>
+          {info?.isCustomDataDir && !info?.isPortable && (
+            <Button variant="ghost" size="sm" onClick={() => void onResetDataDir()}>
+              恢复默认
+            </Button>
+          )}
+        </div>
+      </Row>
+    </>
+  )
+}
 
 function GeneralPage({ s, save }: { s: PublicSettings; save: Save }) {
   const [micOpen, setMicOpen] = useState(false)
@@ -119,6 +217,7 @@ function GeneralPage({ s, save }: { s: PublicSettings; save: Save }) {
         <Row title="自动检查更新" description={IS_MAC ? '有新版本时在「关于」提醒。' : '后台下载更新，重启生效。'}>
           <Switch label="自动检查更新" checked={s.autoUpdate} onChange={(v) => save({ autoUpdate: v })} />
         </Row>
+        <StorageLocationsRows />
       </Section>
       <MicModal
         open={micOpen}
@@ -789,11 +888,7 @@ function AboutPage({ update, s, save }: { update: UpdateState; s: PublicSettings
             {copied ? '✓ 已复制' : '复制'}
           </Button>
         </Row>
-        <Row title="数据位置" description={info?.dataDir ?? ''}>
-          <Button variant="outline" onClick={() => void window.rea.openDataDir()}>
-            打开
-          </Button>
-        </Row>
+        <StorageLocationsRows />
       </Section>
     </div>
   )

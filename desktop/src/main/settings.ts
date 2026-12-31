@@ -29,7 +29,7 @@ import {
   type UniversalClipboardConfig
 } from '../shared/v050-types'
 import { DEFAULT_APP_STYLE_RULES } from './prompts'
-import { DEFAULT_BAILIAN_MODEL, type BailianVocabState } from './asr/bailian'
+import { BAILIAN_MODEL_CATALOG, DEFAULT_BAILIAN_MODEL, type BailianVocabState } from './asr/bailian'
 import { DEFAULT_REFINE_MODEL } from './groq'
 
 // Empty on a fresh install: the model depends on the service the user brings.
@@ -255,8 +255,9 @@ function getCustomQwenKey(): string {
 
 export const getBailianKey = (): string => getOwnBailianKey() || getCustomQwenKey()
 export const getBailianModel = (): BailianAsrModel => {
-  const m = process.env.REA_BAILIAN_MODEL || store().get('bailianModel')
-  return m === 'paraformer-realtime-v2' ? 'paraformer-realtime-v2' : DEFAULT_BAILIAN_MODEL
+  const m = (process.env.REA_BAILIAN_MODEL || store().get('bailianModel') || '').trim()
+  const valid = BAILIAN_MODEL_CATALOG.find((item) => item.id === m)
+  return valid ? valid.id : DEFAULT_BAILIAN_MODEL
 }
 export const getBailianVocab = (): BailianVocabState | null => store().get('bailianVocab')
 export const setBailianVocab = (v: BailianVocabState | null): void => store().set('bailianVocab', v)

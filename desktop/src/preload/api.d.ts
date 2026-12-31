@@ -112,6 +112,8 @@ declare global {
       dictImport(): Promise<Result>
       appInfo(): Promise<AppInfo>
       openDataDir(): Promise<void>
+      chooseDataDir(): Promise<Result & { canceled?: boolean; dataDir?: string }>
+      resetDataDir(): Promise<Result & { dataDir?: string }>
       copyDiagnostics(): Promise<void>
       captureShortcut(target: ShortcutTarget): Promise<CaptureResult>
       captureShortcutEntry(entryId?: string): Promise<CaptureResult>

@@ -82,6 +82,9 @@ export interface MacPermissions {
 export interface AppInfo {
   version: string
   dataDir: string
+  defaultDataDir: string
+  isPortable: boolean
+  isCustomDataDir: boolean
   whatsNew: string[] // what the running version changed (its bundled release notes)
 }
 
@@ -111,6 +114,8 @@ export const HUB = {
   dictImport: 'hub:dict-import',
   appInfo: 'hub:app-info',
   openDataDir: 'hub:open-data-dir',
+  chooseDataDir: 'hub:choose-data-dir',
+  resetDataDir: 'hub:reset-data-dir',
   copyDiagnostics: 'hub:copy-diagnostics', // timings and setup to the clipboard, for 「觉得慢」 reports
   captureShortcut: 'hub:capture-shortcut',
   captureShortcutEntry: 'hub:capture-shortcut-entry',

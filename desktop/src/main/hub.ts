@@ -71,6 +71,7 @@ export function registerHubIpc(deps: {
   retry: (id: string) => Promise<string | null>
   capture: ShortcutCapture
   onDictionaryChanged?: () => void
+  getDataDirMeta?: () => { defaultDataDir: string; isPortable: boolean; isCustomDataDir: boolean }
 }): void {
   const db = getDb
 
@@ -140,11 +141,18 @@ export function registerHubIpc(deps: {
     return { ok: true, message: `${added} 个词已添加${skipped ? `，${skipped} 个已存在` : ''}` }
   })
 
-  ipcMain.handle(HUB.appInfo, (): AppInfo => ({
-    version: app.getVersion(),
-    dataDir: app.getPath('userData'),
-    whatsNew: bundledNotes(app.getVersion())
-  }))
+  ipcMain.handle(HUB.appInfo, (): AppInfo => {
+    const dataDir = app.getPath('userData')
+    const meta = deps.getDataDirMeta?.() ?? { defaultDataDir: dataDir, isPortable: false, isCustomDataDir: false }
+    return {
+      version: app.getVersion(),
+      dataDir,
+      defaultDataDir: meta.defaultDataDir,
+      isPortable: meta.isPortable,
+      isCustomDataDir: meta.isCustomDataDir,
+      whatsNew: bundledNotes(app.getVersion())
+    }
+  })
   ipcMain.handle(HUB.openDataDir, () => shell.openPath(app.getPath('userData')))
   ipcMain.handle(HUB.copyDiagnostics, async () => clipboard.writeText(await diagnostics()))
   ipcMain.handle(HUB.captureShortcut, (_e, target: ShortcutTarget) => deps.capture.start(target))

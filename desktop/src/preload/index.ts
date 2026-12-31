@@ -128,6 +128,9 @@ const api = {
   dictImport: (): Promise<Result> => ipcRenderer.invoke(HUB.dictImport),
   appInfo: (): Promise<AppInfo> => ipcRenderer.invoke(HUB.appInfo),
   openDataDir: (): Promise<void> => ipcRenderer.invoke(HUB.openDataDir),
+  chooseDataDir: (): Promise<Result & { canceled?: boolean; dataDir?: string }> =>
+    ipcRenderer.invoke(HUB.chooseDataDir),
+  resetDataDir: (): Promise<Result & { dataDir?: string }> => ipcRenderer.invoke(HUB.resetDataDir),
   copyDiagnostics: (): Promise<void> => ipcRenderer.invoke(HUB.copyDiagnostics),
   captureShortcut: (target: ShortcutTarget): Promise<CaptureResult> => ipcRenderer.invoke(HUB.captureShortcut, target),
   captureShortcutEntry: (entryId?: string): Promise<CaptureResult> =>

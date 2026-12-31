@@ -16,11 +16,11 @@ import {
   type BrowserWindow
 } from 'electron'
 import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { appendFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { monitorEventLoopDelay } from 'node:perf_hooks'
 import { HUB, type AskResult, type MacPermission, type UpdateState } from '../shared/hub'
 import {
@@ -211,11 +211,80 @@ import { focusInfo, isMuted, setMuted, startHelper, type FocusInfo } from './pla
 
 // 独立版本数据目录隔离：绝不读取或覆盖用户原有的 Saydra 0.2.20 (%APPDATA%\Saydra 或 REATypeless)。
 // 若在打包目录同级放置 portable.flag，则进入 D 盘绿色便携模式，数据统一存放在程序同级 data 目录。
+// 非便携模式支持通过默认数据目录下的 data-dir.json 指针自定义到本地任意盘符/文件夹（如 D 盘）。
 const PORTABLE_FLAG = join(dirname(process.execPath), 'portable.flag')
-if (app.isPackaged && existsSync(PORTABLE_FLAG)) {
-  app.setPath('userData', join(dirname(process.execPath), 'data'))
+const IS_PORTABLE_MODE = app.isPackaged && existsSync(PORTABLE_FLAG)
+const DEFAULT_USER_DATA_DIR = IS_PORTABLE_MODE
+  ? join(dirname(process.execPath), 'data')
+  : join(app.getPath('appData'), 'SaydraLink')
+const DATA_DIR_POINTER_FILE = join(app.getPath('appData'), 'SaydraLink', 'data-dir.json')
+let IS_CUSTOM_DATA_DIR = false
+
+function readCustomDataDirPointer(): string | null {
+  if (IS_PORTABLE_MODE) return null
+  try {
+    if (!existsSync(DATA_DIR_POINTER_FILE)) return null
+    const raw = JSON.parse(readFileSync(DATA_DIR_POINTER_FILE, 'utf8')) as { dataDir?: string }
+    const target = raw?.dataDir?.trim()
+    if (!target) return null
+    const abs = resolve(target)
+    mkdirSync(abs, { recursive: true })
+    return abs
+  } catch {
+    return null
+  }
+}
+
+const CUSTOM_USER_DATA_DIR = readCustomDataDirPointer()
+if (CUSTOM_USER_DATA_DIR && CUSTOM_USER_DATA_DIR.toLowerCase() !== resolve(DEFAULT_USER_DATA_DIR).toLowerCase()) {
+  app.setPath('userData', CUSTOM_USER_DATA_DIR)
+  IS_CUSTOM_DATA_DIR = true
 } else {
-  app.setPath('userData', join(app.getPath('appData'), 'SaydraLink'))
+  app.setPath('userData', DEFAULT_USER_DATA_DIR)
+}
+
+function isNestedPath(a: string, b: string): boolean {
+  const ra = resolve(a).toLowerCase().replace(/[\\\/]+$/, '')
+  const rb = resolve(b).toLowerCase().replace(/[\\\/]+$/, '')
+  return ra === rb || ra.startsWith(`${rb}\\`) || ra.startsWith(`${rb}/`) || rb.startsWith(`${ra}\\`) || rb.startsWith(`${ra}/`)
+}
+
+function verifyDirWritable(dir: string): void {
+  mkdirSync(dir, { recursive: true })
+  const probe = join(dir, `.saydra-link-write-probe-${Date.now()}.tmp`)
+  writeFileSync(probe, 'ok', 'utf8')
+  unlinkSync(probe)
+}
+
+/** 将现有用户关键数据安全复制到新目录（绝不删除旧目录，保留原位备份）。 */
+function migrateUserDataSafe(fromDir: string, toDir: string): void {
+  mkdirSync(toDir, { recursive: true })
+  const entries = [
+    'config.json',
+    'saydra.db',
+    'saydra.db-wal',
+    'saydra.db-shm',
+    'clipboard.db',
+    'clipboard.db-wal',
+    'clipboard.db-shm',
+    'lan-devices.json',
+    'lan-cert.pem',
+    'lan-key.pem',
+    'lan-transfers.json',
+    'clipboard-images',
+    'transfers',
+    'recordings'
+  ]
+  for (const name of entries) {
+    const src = join(fromDir, name)
+    const dst = join(toDir, name)
+    if (!existsSync(src)) continue
+    try {
+      cpSync(src, dst, { recursive: true, force: true })
+    } catch {
+      /* 锁定的临时文件或不存在时跳过，不中断迁移 */
+    }
+  }
 }
 
 // Self-test: REA_SELFTEST_WAV=<file.wav> runs one full dictation with the wav as
@@ -2074,32 +2143,35 @@ function wireIpc(): void {
     await shell.openPath(dir)
   })
   ipcMain.handle(TRANSFER_IPC.chooseReceiveDir, async () => {
-    if (!lanServer) return { ok: false, message: '局域网服务尚未初始化' }
     const win = getHub()
-    const currentDir = lanServer.getTransferReceiveDir()
+    const currentDir = lanServer?.getTransferReceiveDir() ?? (getTransferReceiveDir() || defaultTransferReceiveDir())
     const opts = {
       title: '选择手机传文件的保存文件夹',
       defaultPath: currentDir,
       properties: ['openDirectory' as const, 'createDirectory' as const]
     }
     const res = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts)
-    if (res.canceled || !res.filePaths[0]) return { ok: true, canceled: true, state: lanServer.getTransferState() }
-    const picked = res.filePaths[0]
+    if (res.canceled || !res.filePaths[0]) {
+      return { ok: true, canceled: true, state: lanServer?.getTransferState() }
+    }
+    const picked = resolve(res.filePaths[0])
     try {
-      const state = lanServer.setTransferReceiveDir(picked)
-      setTransferReceiveDir(state.receiveDir)
+      verifyDirWritable(picked)
+      setTransferReceiveDir(picked)
+      const state = lanServer?.setTransferReceiveDir(picked)
       notifyHub('transfer')
+      notifyHub('settings')
       return { ok: true, canceled: false, state }
     } catch (err) {
-      return { ok: false, message: err instanceof Error ? err.message : '设置保存目录失败' }
+      return { ok: false, message: err instanceof Error ? err.message : '所选目录不可写，请更换其他文件夹' }
     }
   })
   ipcMain.handle(TRANSFER_IPC.resetReceiveDir, () => {
-    if (!lanServer) return null
     const defDir = defaultTransferReceiveDir()
-    const state = lanServer.setTransferReceiveDir(defDir)
     setTransferReceiveDir('')
+    const state = lanServer?.setTransferReceiveDir(defDir) ?? null
     notifyHub('transfer')
+    notifyHub('settings')
     return state
   })
   ipcMain.handle(TRANSFER_IPC.readImagePreview, async (_e, id: string) => {
@@ -2296,7 +2368,68 @@ function wireIpc(): void {
   ipcMain.handle(IPC.openExternal, (_e, url: string) => {
     if (/^https:\/\//.test(url)) return shell.openExternal(url)
   })
-  registerHubIpc({ retry: retryFromHistory, capture, onDictionaryChanged: triggerBailianVocabSync })
+  registerHubIpc({
+    retry: retryFromHistory,
+    capture,
+    onDictionaryChanged: triggerBailianVocabSync,
+    getDataDirMeta: () => ({
+      defaultDataDir: DEFAULT_USER_DATA_DIR,
+      isPortable: IS_PORTABLE_MODE,
+      isCustomDataDir: IS_CUSTOM_DATA_DIR
+    })
+  })
+  ipcMain.handle(HUB.chooseDataDir, async () => {
+    if (IS_PORTABLE_MODE) {
+      return { ok: false, message: '当前为绿色便携模式，数据固定保存在程序同级 data 目录中（移动整个便携文件夹即可更改位置）。' }
+    }
+    const currentDir = app.getPath('userData')
+    const win = getHub()
+    const opts = {
+      title: '选择新的本地数据目录（将自动拷贝现有设置、词典、配对与历史记录并重启生效）',
+      defaultPath: currentDir,
+      properties: ['openDirectory' as const, 'createDirectory' as const]
+    }
+    const res = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts)
+    if (res.canceled || !res.filePaths[0]) return { ok: true, canceled: true, message: '' }
+    const picked = resolve(res.filePaths[0])
+    if (isNestedPath(currentDir, picked)) {
+      return { ok: false, message: '新目录不能与当前数据目录相同或互相包含，请选择一个独立文件夹。' }
+    }
+    try {
+      verifyDirWritable(picked)
+      migrateUserDataSafe(currentDir, picked)
+      mkdirSync(dirname(DATA_DIR_POINTER_FILE), { recursive: true })
+      writeFileSync(DATA_DIR_POINTER_FILE, JSON.stringify({ dataDir: picked, updatedAt: Date.now() }, null, 2), 'utf8')
+      setTimeout(() => {
+        app.relaunch()
+        app.exit(0)
+      }, 350)
+      return { ok: true, canceled: false, dataDir: picked, message: `已迁移数据至 ${picked}，正在自动重启生效…` }
+    } catch (err) {
+      return { ok: false, message: `更改数据位置失败：${err instanceof Error ? err.message : String(err)}` }
+    }
+  })
+  ipcMain.handle(HUB.resetDataDir, async () => {
+    if (IS_PORTABLE_MODE) {
+      return { ok: false, message: '绿色便携模式无需重置数据位置。' }
+    }
+    const currentDir = app.getPath('userData')
+    const target = resolve(DEFAULT_USER_DATA_DIR)
+    try {
+      if (!isNestedPath(currentDir, target)) {
+        verifyDirWritable(target)
+        migrateUserDataSafe(currentDir, target)
+      }
+      if (existsSync(DATA_DIR_POINTER_FILE)) unlinkSync(DATA_DIR_POINTER_FILE)
+      setTimeout(() => {
+        app.relaunch()
+        app.exit(0)
+      }, 350)
+      return { ok: true, dataDir: target, message: `已恢复默认数据位置（${target}），正在自动重启生效…` }
+    } catch (err) {
+      return { ok: false, message: `恢复默认数据位置失败：${err instanceof Error ? err.message : String(err)}` }
+    }
+  })
   ipcMain.handle(HUB.captureShortcutEntry, (_e, entryId?: string) => capture.startForEntry(entryId))
   ipcMain.handle(HUB.getShortcutConfigV2, () => getShortcutConfigV2())
   ipcMain.handle(HUB.saveShortcutConfigV2, (_e, cfg: ShortcutConfigV2) => {

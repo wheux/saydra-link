@@ -69,10 +69,14 @@ class MockWs implements WsLike {
 }
 
 async function testQwenRealtimeProtocol(): Promise<void> {
-  // 1. 模型目录完整性
+  // 1. 模型目录完整性（确认三模型均在白名单目录内，防止 settings.getBailianModel 拦截回弹）
   assert.ok(BAILIAN_MODEL_CATALOG.some((m) => m.id === 'qwen3-asr-flash-realtime' && m.protocol === 'qwen-realtime'))
   assert.ok(BAILIAN_MODEL_CATALOG.some((m) => m.id === 'fun-asr-realtime' && m.protocol === 'dashscope-inference'))
   assert.ok(BAILIAN_MODEL_CATALOG.some((m) => m.id === 'paraformer-realtime-v2' && m.protocol === 'dashscope-inference'))
+  for (const id of ['qwen3-asr-flash-realtime', 'fun-asr-realtime', 'paraformer-realtime-v2'] as const) {
+    const resolved = BAILIAN_MODEL_CATALOG.find((item) => item.id === id)?.id
+    assert.equal(resolved, id, `模型 ${id} 必须可正常选中与回读`)
+  }
   assert.equal(
     buildQwenRealtimeWsUrl('qwen3-asr-flash-realtime'),
     'wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime'
