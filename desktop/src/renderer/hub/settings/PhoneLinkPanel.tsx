@@ -31,6 +31,7 @@ export function PhoneLinkPanel({
   const [busyToggle, setBusyToggle] = useState(false)
   const [busyBind, setBusyBind] = useState(false)
   const [busyPair, setBusyPair] = useState(false)
+  const [busyUsb, setBusyUsb] = useState(false)
   const [copiedFw, setCopiedFw] = useState(false)
   const [audioOutputs, setAudioOutputs] = useState<VirtualAudioDeviceInfo[]>([])
   const [audioInputs, setAudioInputs] = useState<VirtualAudioDeviceInfo[]>([])
@@ -147,6 +148,40 @@ export function PhoneLinkPanel({
     await window.rea.lanRevokeDevice(id)
   }
 
+  const makePrimary = async (id: string) => {
+    const updated = await window.rea.lanSetPrimaryDevice(id)
+    if (updated) setStatus(updated)
+  }
+
+  const refreshUsb = async () => {
+    setBusyUsb(true)
+    setErr('')
+    try {
+      await window.rea.lanUsbRefresh()
+      const s = await window.rea.lanGetStatus()
+      if (s) setStatus(s)
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusyUsb(false)
+    }
+  }
+
+  const toggleUsbReverse = async (enable: boolean) => {
+    setBusyUsb(true)
+    setErr('')
+    try {
+      if (enable) await window.rea.lanUsbEnableReverse()
+      else await window.rea.lanUsbDisableReverse()
+      const s = await window.rea.lanGetStatus()
+      if (s) setStatus(s)
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusyUsb(false)
+    }
+  }
+
   const copyFirewall = async () => {
     if (!status) return
     await window.rea.copyText(status.firewallCommand)
@@ -167,14 +202,18 @@ export function PhoneLinkPanel({
 
   const running = Boolean(status?.running)
   const connected = status?.connectedDevice ?? null
+  const onlineCount = status?.connectedDevices?.length ?? (connected ? 1 : 0)
   const isPhoneMic = selectedMicId === PHONE_MIC_ID
   const vmic = status?.virtualMic
+  const usb = status?.usb
   const modeLabel =
     connected?.mode === 'text'
       ? '传文字模式'
       : connected?.mode === 'system_mic'
         ? '电脑通用麦克风模式'
-        : 'Saydra 听写模式'
+        : connected?.mode === 'transfer'
+          ? '互传 / 拍题模式'
+          : 'Saydra 听写模式'
 
   const sourceLabel = !running
     ? '接收器已停止，当前未监听任何局域网端口'
@@ -209,10 +248,12 @@ export function PhoneLinkPanel({
           <div class="phone-status-text">
             <b>
               {!running
-                ? '局域网接收器：已停止'
+                ? '局域网 / USB 接收器：已停止'
                 : connected
-                  ? `已连接：${connected.name}（${modeLabel}）`
-                  : '局域网接收器：监听中 · 等待手机连接'}
+                  ? onlineCount > 1
+                    ? `已同时在线 ${onlineCount} 台设备 · 主麦克风：${connected.name}（${modeLabel}）`
+                    : `已连接：${connected.name}（${modeLabel}${connected.transport === 'usb' ? ' · USB 有线直连' : ''}）`
+                  : '局域网 / USB 接收器：监听中 · 等待手机或平板连接'}
             </b>
             <small>{sourceLabel}</small>
           </div>
@@ -241,7 +282,15 @@ export function PhoneLinkPanel({
               {status.interfaces.map((iface) => (
                 <option key={iface.ip} value={iface.ip}>
                   {iface.name} ({iface.ip})
-                  {iface.recommended ? ' · 推荐' : iface.isVirtual ? ' · 虚拟网卡' : ''}
+                  {iface.isUsbTethering
+                    ? ' · USB 有线共享网络'
+                    : iface.isOverlayVpn
+                      ? ' · 异地组网 (免 AP 隔离)'
+                      : iface.recommended
+                        ? ' · 推荐'
+                        : iface.isVirtual
+                          ? ' · 虚拟网卡'
+                          : ''}
                 </option>
               ))}
             </select>
@@ -331,8 +380,10 @@ export function PhoneLinkPanel({
             <b>电脑通用麦克风（供游戏 / Discord / 会议 / 录音软件使用）</b>
             <small>
               {vmic?.streaming
-                ? `运行中（缓冲 ${vmic.bufferMs}ms · 欠载 ${vmic.underruns} · 溢出 ${vmic.overruns}）· 不触发 Saydra 识别与粘贴`
-                : '待机静音 · 绝不自动修改 Windows 默认播放或录音设备，游戏声音继续由原耳机播放'}
+                ? `运行中（${(vmic.sampleRate ?? 16000) / 1000}kHz ${vmic.encoding === 'ima_adpcm' ? 'ADPCM 低带宽抗抖动' : 'PCM'}${
+                    vmic.dsp?.aec || vmic.dsp?.ns ? ' · 硬件降噪/消回声已开启' : ''
+                  } · 缓冲 ${vmic.bufferMs}ms · 欠载 ${vmic.underruns} · 溢出 ${vmic.overruns}）`
+                : '待机静音 · 支持 16kHz 标准与 48kHz 高清宽频，绝不修改 Windows 默认播放或录音设备'}
             </small>
           </div>
           <div class="phone-actions">
@@ -395,9 +446,60 @@ export function PhoneLinkPanel({
         )}
       </div>
 
+      {/* v0.6.0 USB 有线直连模式（破除校园网 AP 隔离与 Wi-Fi 抖动） */}
+      {status && (
+        <div class="vmic-box">
+          <div class="vmic-head">
+            <div>
+              <b>USB 有线直连模式（0 丢包 · 破除校园网/企业网 AP 隔离）</b>
+              <small>
+                {usb?.reverseActive
+                  ? `ADB 有线隧道已激活（手机端直连 127.0.0.1:${status.port} 即可 <2ms 满速通信）`
+                  : status.loopbackListening
+                    ? `回环伴生端口 127.0.0.1:${status.port} 已就绪：插数据线可开启「手机 USB 网络共享」自动识别网卡，或一键建立 ADB 有线隧道`
+                    : '开启接收器后，支持通过 USB 数据线免 Wi-Fi 直连'}
+              </small>
+            </div>
+            <div class="phone-actions">
+              <Button variant="outline" size="sm" loading={busyUsb} onClick={() => void refreshUsb()}>
+                检测 USB 手机
+              </Button>
+              {usb?.reverseActive ? (
+                <Button variant="outline" size="sm" loading={busyUsb} onClick={() => void toggleUsbReverse(false)}>
+                  关闭 ADB 隧道
+                </Button>
+              ) : (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  loading={busyUsb}
+                  disabled={!running}
+                  onClick={() => void toggleUsbReverse(true)}
+                >
+                  一键开启 ADB 有线直连
+                </Button>
+              )}
+            </div>
+          </div>
+          {usb && usb.devices.length > 0 && (
+            <div class="vmic-endpoints">
+              <span>
+                已识别 USB 设备：
+                <code>
+                  {usb.devices.map((d) => `${d.model || d.serial} (${d.state})`).join('、')}
+                </code>
+              </span>
+            </div>
+          )}
+          {usb?.error && <p class="field-error">{usb.error}</p>}
+        </div>
+      )}
+
       {status && status.devices.length > 0 && (
         <div class="device-list">
-          <div class="device-list-title">已授权设备（Saydra 听写、电脑通用麦克风、传文字共用一次配对，可随时撤销）</div>
+          <div class="device-list-title">
+            已授权设备（支持手机 + 平板多设备同时在线协同，剪贴板与文件自动同步，可指定主麦克风）
+          </div>
           {status.devices.map((d) => (
             <div class="device-row" key={d.id}>
               <div class="device-info">
@@ -405,14 +507,23 @@ export function PhoneLinkPanel({
                   <span class={`phone-dot small${d.connected ? ' on' : ''}`} />
                   {d.name}
                   {d.androidVersion && <small>Android {d.androidVersion}</small>}
+                  {d.connected && d.isPrimary && <small> · 主麦克风</small>}
+                  {d.connected && d.transport === 'usb' && <small> · USB 有线</small>}
                 </span>
                 <small>
                   配对于 {formatTime(d.pairedAt)} · {d.connected ? '当前在线' : `上次连接 ${formatTime(d.lastSeenAt)}`}
                 </small>
               </div>
-              <Button variant="outline" size="sm" onClick={() => void revoke(d.id)}>
-                撤销授权
-              </Button>
+              <div class="phone-actions">
+                {d.connected && !d.isPrimary && (
+                  <Button variant="outline" size="sm" onClick={() => void makePrimary(d.id)}>
+                    设为主麦克风
+                  </Button>
+                )}
+                <Button variant="outline" size="sm" onClick={() => void revoke(d.id)}>
+                  撤销授权
+                </Button>
+              </div>
             </div>
           ))}
         </div>

@@ -95,6 +95,10 @@ fun MainScreen(
     onRequestSysMicStart: () -> Unit,
     onStopSysMic: () -> Unit,
     onToggleSysMicMute: () -> Unit,
+    onUpdateSysMicOptions: (Boolean, Boolean, Boolean, Boolean, Boolean) -> Unit,
+    onConnectUsbWired: () -> Unit,
+    onTakeOcrPhoto: () -> Unit,
+    onPickOcrImage: () -> Unit,
     onRequestSpeechStart: () -> Unit,
     onStopSpeech: () -> Unit,
     onDraftChange: (String) -> Unit,
@@ -165,6 +169,7 @@ fun MainScreen(
                 state = state,
                 onOpenPairing = onOpenPairing,
                 onReconnect = onReconnect,
+                onConnectUsbWired = onConnectUsbWired,
                 onSearchLanPc = onSearchLanPc,
                 onOpenUpdateAddr = onOpenUpdateAddr,
                 onUnpair = onUnpair,
@@ -242,7 +247,8 @@ fun MainScreen(
                     state = state,
                     onStart = onRequestSysMicStart,
                     onStop = onStopSysMic,
-                    onToggleMute = onToggleSysMicMute
+                    onToggleMute = onToggleSysMicMute,
+                    onUpdateOptions = onUpdateSysMicOptions
                 )
                 AppMode.TEXT -> TextModePane(
                     state = state,
@@ -282,6 +288,8 @@ fun MainScreen(
                     state = state,
                     onSendFromClipboard = onSendFromClipboard,
                     onPickFilesToSend = onPickFilesToSend,
+                    onTakeOcrPhoto = onTakeOcrPhoto,
+                    onPickOcrImage = onPickOcrImage,
                     onCopyTextToPhone = onCopyTransferText,
                     onSaveToPublic = onSaveTransfer,
                     onShareFile = onShareTransfer,
@@ -352,6 +360,7 @@ private fun ConnectionHeaderCard(
     state: AppUiState,
     onOpenPairing: () -> Unit,
     onReconnect: () -> Unit,
+    onConnectUsbWired: () -> Unit,
     onSearchLanPc: () -> Unit,
     onOpenUpdateAddr: () -> Unit,
     onUnpair: () -> Unit,
@@ -443,6 +452,9 @@ private fun ConnectionHeaderCard(
                             Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("重新连接", fontSize = 12.sp)
+                        }
+                        OutlinedButton(onClick = onConnectUsbWired) {
+                            Text("USB直连(127.0.0.1)", fontSize = 12.sp)
                         }
                         OutlinedButton(onClick = onSearchLanPc) {
                             Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(15.dp))
@@ -625,12 +637,14 @@ private fun MicModePane(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SystemMicModePane(
     state: AppUiState,
     onStart: () -> Unit,
     onStop: () -> Unit,
-    onToggleMute: () -> Unit
+    onToggleMute: () -> Unit,
+    onUpdateOptions: (Boolean, Boolean, Boolean, Boolean, Boolean) -> Unit
 ) {
     val connected = state.connectionState is ConnectionState.Connected
 
@@ -694,6 +708,43 @@ private fun SystemMicModePane(
                     else -> "电脑通用麦克风（持续供音中）"
                 }
             )
+
+            // v0.6.0 音质与硬件降噪/回声消除开关组（推流前可自由切换）
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                FilterChip(
+                    selected = state.sysMicHd48k,
+                    enabled = !state.sysMicStreaming,
+                    onClick = { onUpdateOptions(!state.sysMicHd48k, state.sysMicAdpcm, state.sysMicAec, state.sysMicNs, state.sysMicAgc) },
+                    label = { Text(if (state.sysMicHd48k) "48kHz 高清宽频(20ms)" else "16kHz 标准语音", fontSize = 11.sp) }
+                )
+                FilterChip(
+                    selected = state.sysMicAdpcm,
+                    enabled = !state.sysMicStreaming,
+                    onClick = { onUpdateOptions(state.sysMicHd48k, !state.sysMicAdpcm, state.sysMicAec, state.sysMicNs, state.sysMicAgc) },
+                    label = { Text("ADPCM 抗弱网省流", fontSize = 11.sp) }
+                )
+                FilterChip(
+                    selected = state.sysMicAec,
+                    enabled = !state.sysMicStreaming,
+                    onClick = { onUpdateOptions(state.sysMicHd48k, state.sysMicAdpcm, !state.sysMicAec, state.sysMicNs, state.sysMicAgc) },
+                    label = { Text("回声消除 AEC", fontSize = 11.sp) }
+                )
+                FilterChip(
+                    selected = state.sysMicNs,
+                    enabled = !state.sysMicStreaming,
+                    onClick = { onUpdateOptions(state.sysMicHd48k, state.sysMicAdpcm, state.sysMicAec, !state.sysMicNs, state.sysMicAgc) },
+                    label = { Text("智能降噪 NS", fontSize = 11.sp) }
+                )
+                FilterChip(
+                    selected = state.sysMicAgc,
+                    enabled = !state.sysMicStreaming,
+                    onClick = { onUpdateOptions(state.sysMicHd48k, state.sysMicAdpcm, state.sysMicAec, state.sysMicNs, !state.sysMicAgc) },
+                    label = { Text("自动增益 AGC", fontSize = 11.sp) }
+                )
+            }
 
             if (state.sysMicBanner != null) {
                 Text(state.sysMicBanner, fontSize = 13.sp, color = Color(0xFF1D4ED8))

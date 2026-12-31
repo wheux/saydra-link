@@ -1,4 +1,3 @@
-import java.io.File
 import java.util.Properties
 
 plugins {
@@ -22,17 +21,17 @@ android {
         applicationId = "com.saydralink.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 8
-        versionName = "0.5.3"
+        versionCode = 9
+        versionName = "0.6.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         val hasCustomReleaseKey = keystorePropsFile.exists() && !keystoreProps.getProperty("storeFile").isNullOrBlank()
-        buildConfigField("boolean", "IS_LEGACY_COMPAT_SIGNING", (!hasCustomReleaseKey).toString())
+        buildConfigField("boolean", "IS_LEGACY_COMPAT_SIGNING", (!hasCustomReleaseKey || keystoreProps.getProperty("legacy") == "true").toString())
     }
 
     signingConfigs {
         if (keystorePropsFile.exists() && !keystoreProps.getProperty("storeFile").isNullOrBlank()) {
             create("releaseCustom") {
-                storeFile = File(keystoreProps.getProperty("storeFile"))
+                storeFile = rootProject.file(keystoreProps.getProperty("storeFile"))
                 storePassword = keystoreProps.getProperty("storePassword")
                 keyAlias = keystoreProps.getProperty("keyAlias")
                 keyPassword = keystoreProps.getProperty("keyPassword")
@@ -106,6 +105,18 @@ gradle.taskGraph.whenReady {
 
 dependencyLocking {
     lockAllConfigurations()
+}
+
+// v0.6.0 双端规则单一权威源自动同步：构建与单测前自动从 ../../shared-rules/subject-rules.json 同步至 Android assets
+val syncSharedSubjectRules = tasks.register<Copy>("syncSharedSubjectRules") {
+    val sharedRulesFile = rootProject.file("../shared-rules/subject-rules.json")
+    onlyIf { sharedRulesFile.exists() }
+    from(sharedRulesFile)
+    into(layout.projectDirectory.dir("src/main/assets/rules"))
+}
+
+tasks.matching { it.name == "preBuild" }.configureEach {
+    dependsOn(syncSharedSubjectRules)
 }
 
 dependencies {

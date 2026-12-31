@@ -119,11 +119,19 @@ export function floatToInt16Pcm(samples: Float32Array): Uint8Array {
 }
 
 /** 拼接多段已确认识别文本：中文自带标点直接拼接，相邻英文/数字补空格 */
-export function joinBailianSentences(parts: string[]): string {
+export function joinBailianSentences(parts: string[], formatPauses = false): string {
   return parts
     .map((p) => p.trim())
     .filter(Boolean)
-    .reduce((acc, p) => (acc && /[A-Za-z0-9]$/.test(acc) && /^[A-Za-z0-9]/.test(p) ? `${acc} ${p}` : acc + p), '')
+    .reduce((acc, p) => {
+      if (/[A-Za-z0-9]$/.test(acc) && /^[A-Za-z0-9]/.test(p)) return acc + ' ' + p
+      // 仅在有明确分句提示的中文片段边界补逗号，避免拆开公式和单位。
+      if (formatPauses && /[\p{Script=Han}]{3}$/u.test(acc) &&
+          /^(?:然后|接下来|但是|所以|接着|另外|还有|我想|请问|你帮我|我们再)/u.test(p)) {
+        return acc + '，' + p
+      }
+      return acc + p
+    }, '')
 }
 
 export function mapBailianError(code?: string, message?: string): ApiError {
@@ -148,6 +156,7 @@ export function mapBailianError(code?: string, message?: string): ApiError {
 }
 
 export interface BailianStreamOptions {
+  formatPauses?: boolean
   apiKey: string
   model?: BailianAsrModel
   vocabularyId?: string
@@ -356,7 +365,7 @@ export function createQwenRealtimeStream(opts: BailianStreamOptions): BailianStr
     const parts = settledList()
     const leftover = currentTail()
     if (leftover && !parts.includes(leftover)) parts.push(leftover)
-    finalText = joinBailianSentences(parts)
+    finalText = joinBailianSentences(parts, opts.formatPauses)
     closeQuietly()
     const res = finishResolve
     finishResolve = finishReject = null
@@ -743,7 +752,7 @@ function createDashScopeInferenceStream(opts: BailianStreamOptions): BailianStre
     clearTimers()
     const parts = settledList()
     if (tail.trim()) parts.push(tail.trim())
-    finalText = joinBailianSentences(parts)
+    finalText = joinBailianSentences(parts, opts.formatPauses)
     closeQuietly()
     const res = finishResolve
     finishResolve = finishReject = null

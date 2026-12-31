@@ -22,6 +22,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.journeyapps.barcodescanner.ScanContract
@@ -42,6 +43,35 @@ class MainActivity : ComponentActivity() {
     private var pendingExportPassphrase: String? = null
     private var pendingImportPassphrase: String? = null
     private var pendingApkToInstall: File? = null
+    private var pendingOcrPhotoUri: Uri? = null
+
+    private val cameraPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            launchOcrCameraCapture()
+        } else {
+            Toast.makeText(this, "需要相机权限才能拍照识题", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private val takeOcrPictureLauncher = registerForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { success ->
+        val uri = pendingOcrPhotoUri
+        pendingOcrPhotoUri = null
+        if (success && uri != null) {
+            controller.recognizeStemPhotoToPc(uri)
+        }
+    }
+
+    private val pickOcrImageLauncher = registerForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            controller.recognizeStemPhotoToPc(uri)
+        }
+    }
 
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -176,6 +206,12 @@ class MainActivity : ComponentActivity() {
                     onRequestSysMicStart = { ensureMicPermissionThen { ensureNotificationThenStartSysMic() } },
                     onStopSysMic = { controller.stopSystemMic("user_stop") },
                     onToggleSysMicMute = { controller.toggleSystemMicMute() },
+                    onUpdateSysMicOptions = { hd48k, adpcm, aec, ns, agc ->
+                        controller.setSysMicOptions(hd48k, adpcm, aec, ns, agc)
+                    },
+                    onConnectUsbWired = { controller.connectUsbWired() },
+                    onTakeOcrPhoto = { ensureCameraThenTakeOcrPhoto() },
+                    onPickOcrImage = { pickOcrImageLauncher.launch("image/*") },
                     onRequestSpeechStart = { ensureMicPermissionThen { controller.startSystemSpeech() } },
                     onStopSpeech = { controller.stopSystemSpeech() },
                     onDraftChange = { controller.updateDraftText(it) },
@@ -259,6 +295,26 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         super.onDestroy()
         controller.release()
+    }
+
+    private fun ensureCameraThenTakeOcrPhoto() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            launchOcrCameraCapture()
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun launchOcrCameraCapture() {
+        runCatching {
+            val dir = File(cacheDir, "transfers").apply { mkdirs() }
+            val photoFile = File(dir, "ocr-capture-${System.currentTimeMillis()}.jpg")
+            val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", photoFile)
+            pendingOcrPhotoUri = uri
+            takeOcrPictureLauncher.launch(uri)
+        }.onFailure { err ->
+            Toast.makeText(this, "无法启动相机：${err.message}", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun handleIncomingShareIntent(intent: Intent?) {

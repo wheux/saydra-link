@@ -58,6 +58,7 @@ enum class DisconnectCategory(val label: String) {
     AUTH_REJECTED_NON_REVOKED("鉴权未通过（非明确撤销）"),
     CERT_MISMATCH("证书身份不匹配"),
     REVOKED("电脑已撤销授权"),
+    REPLACED_BY_PEER("已被新会话接管"),
     CLOSED_BY_SERVER("电脑端已停止服务"),
     CLIENT_DISCONNECT("本机主动断开")
 }
@@ -89,7 +90,20 @@ data class PcHelloState(
     val refineReady: Boolean = false,
     val refineModelLabel: String = "",
     val transferSupported: Boolean = false,
-    val clipboardSyncEnabled: Boolean = false
+    val clipboardSyncEnabled: Boolean = false,
+    val multiDeviceSupported: Boolean = false,
+    val usbDirectSupported: Boolean = false,
+    val ocrSupported: Boolean = false,
+    val ocrReady: Boolean = false
+)
+
+data class OcrRecognizeResult(
+    val ok: Boolean,
+    val text: String,
+    val deliveryStatus: String = "pasted",
+    val modelUsed: String = "",
+    val elapsedMs: Long = 0L,
+    val error: String? = null
 )
 
 data class AudioSessionResult(

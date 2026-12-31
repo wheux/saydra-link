@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import QRCode from 'qrcode'
-import type { ActivePairingSession, PairedDevicePublic, PhoneMode } from '../../shared/lan-types'
+import type { ActivePairingSession, ConnectionTransport, PairedDevicePublic, PhoneMode } from '../../shared/lan-types'
 
 export const PAIR_CODE_TTL_MS = 120_000
 export const PAIR_MAX_ATTEMPTS = 5
@@ -238,18 +238,48 @@ export class PairingManager {
     return false
   }
 
-  listPublic(connectedDeviceId: string | null, connectedMode?: PhoneMode): PairedDevicePublic[] {
+  hasDevice(deviceId: string): boolean {
+    return this.devices.some((d) => d.id === deviceId) && !this.revokedIds[deviceId]
+  }
+
+  listPublic(
+    connectedOrMap:
+      | string
+      | null
+      | ReadonlyMap<string, { mode?: PhoneMode; isPrimary?: boolean; transport?: ConnectionTransport }>,
+    connectedMode?: PhoneMode
+  ): PairedDevicePublic[] {
+    const connMap: ReadonlyMap<string, { mode?: PhoneMode; isPrimary?: boolean; transport?: ConnectionTransport }> =
+      typeof connectedOrMap === 'object' && connectedOrMap !== null && 'get' in connectedOrMap
+        ? connectedOrMap
+        : connectedOrMap
+          ? new Map<string, { mode?: PhoneMode; isPrimary?: boolean; transport?: ConnectionTransport }>([
+              [connectedOrMap, { mode: connectedMode, isPrimary: true }]
+            ])
+          : new Map<string, { mode?: PhoneMode; isPrimary?: boolean; transport?: ConnectionTransport }>()
+
     return this.devices
-      .map((d) => ({
-        id: d.id,
-        name: d.name,
-        androidVersion: d.androidVersion,
-        appVersion: d.appVersion,
-        pairedAt: d.pairedAt,
-        lastSeenAt: d.lastSeenAt,
-        connected: d.id === connectedDeviceId,
-        mode: d.id === connectedDeviceId ? connectedMode : undefined
-      }))
-      .sort((a, b) => Number(b.connected) - Number(a.connected) || b.lastSeenAt - a.lastSeenAt)
+      .map((d) => {
+        const live = connMap.get(d.id)
+        const connected = Boolean(live)
+        return {
+          id: d.id,
+          name: d.name,
+          androidVersion: d.androidVersion,
+          appVersion: d.appVersion,
+          pairedAt: d.pairedAt,
+          lastSeenAt: d.lastSeenAt,
+          connected,
+          isPrimary: live?.isPrimary,
+          transport: live?.transport,
+          mode: live?.mode
+        }
+      })
+      .sort(
+        (a, b) =>
+          Number(b.connected) - Number(a.connected) ||
+          Number(Boolean(b.isPrimary)) - Number(Boolean(a.isPrimary)) ||
+          b.lastSeenAt - a.lastSeenAt
+      )
   }
 }

@@ -59,22 +59,27 @@ import {
 import {
   CLIPBOARD_IPC,
   LAN_IPC,
+  OCR_IPC,
   PHONE_MIC_ID,
   SPEECH_IPC,
   TRANSFER_IPC,
+  type OcrStemRequest,
+  type OcrStemResult,
   type RefineMode,
   type TransferItem,
   type VirtualAudioDeviceInfo,
   type VirtualMicState
 } from '../shared/lan-types'
 import { MODEL_HOTWORD_CAPABILITIES, selectDynamicHotwords } from '../shared/hotwords'
+import { cleanOralFillers } from '../shared/speech-engine'
 import type { FormulaOutputFormat, SubjectDictRule, SubjectMode, VoiceCommandAction } from '../shared/speech-engine'
 import type { SpeechResultSnapshot, SubjectSpeechConfig, UniversalClipboardConfig } from '../shared/v050-types'
 import { verifyTargetFocus } from './focus-guard'
 import { buildImageThumbnailDataUrl } from './lan/clipboard-watcher'
 import { LanBridgeServer } from './lan/server'
 import { isImageMimeOrName } from './lan/transfer-store'
-import { encodeWav16kMono, type AudioResultPayload, type TextAckPayload } from './lan/protocol'
+import { encodeWav16kMono, resampleFloat32To16k, type AudioResultPayload, type TextAckPayload } from './lan/protocol'
+import { buildVisionTargets, recognizeStemImage } from './ocr-stem'
 import type { FinishedPhoneAudio } from './lan/phone-source'
 import { createUniversalClipboardController, type UniversalClipboardController } from './universal-clipboard'
 import { runSubjectSpeechPipeline } from './speech-pipeline'
@@ -139,6 +144,7 @@ import {
   getBailianVocab,
   getCloudRefineEnabled,
   getClipboardSyncEnabled,
+  getCustomServices,
   getHistoryRetention,
   getInteractionSounds,
   getLanBindAddress,
@@ -369,6 +375,7 @@ let lastLearned: Learned = { words: [], heard: [] }
 let lanServer: LanBridgeServer | null = null
 let universalClipboard: UniversalClipboardController | null = null
 let lastSpeechSnapshot: SpeechResultSnapshot | null = null
+let lastOcrResult: OcrStemResult | null = null
 let lastPastedTextForUndo = ''
 
 // 通用麦与听写并行分流（Tee）状态：仅在用户主动按下听写快捷键期间短暂挂载，松开即摘除，绝不中断通用麦音频流
@@ -389,6 +396,150 @@ let parallelTap: ParallelSystemMicTap | null = null
 function publishSpeechSnapshot(snap: SpeechResultSnapshot | null): void {
   lastSpeechSnapshot = snap
   getHub()?.webContents.send(SPEECH_IPC.resultChanged, snap)
+}
+
+function publishOcrResult(res: OcrStemResult | null): void {
+  lastOcrResult = res
+  getHub()?.webContents.send(OCR_IPC.resultChanged, res)
+  notifyHub('ocr')
+}
+
+function resolveAvailableVisionTargets() {
+  return buildVisionTargets({
+    bailianKey: getBailianKey(),
+    siliconflowKey: getSiliconflowKey(),
+    groqKey: getApiKey(),
+    customServices: getCustomServices().map((c) => ({
+      baseUrl: c.baseUrl,
+      apiKey: c.apiKey,
+      model: c.model
+    }))
+  })
+}
+
+async function readClipboardImageDataUrl(): Promise<string | null> {
+  try {
+    const items = await clipboard.read()
+    for (const item of items) {
+      const imgType = item.types.find((t) => t === 'image/png' || t === 'image/jpeg' || t === 'image/webp' || t.startsWith('image/'))
+      if (imgType) {
+        const blob = await item.getType(imgType)
+        if (blob instanceof Blob) {
+          const buf = Buffer.from(await blob.arrayBuffer())
+          if (buf.length > 0) {
+            return `data:${imgType};base64,${buf.toString('base64')}`
+          }
+        }
+      }
+    }
+  } catch {}
+  return null
+}
+
+async function executeStemOcr(req: OcrStemRequest, fromRemotePhone = false): Promise<OcrStemResult> {
+  // PR #1 · OCR 必须在识别前锁定目标，云端返回后再核对同一控件。
+  const delivery = req.delivery ?? 'clipboard'
+  if (delivery === 'paste' && !fromRemotePhone) {
+    getHub()?.hide()
+    await new Promise((resolve) => setTimeout(resolve, 120))
+  }
+  const capturedTarget = delivery === 'paste' ? await focusInfo(PASTE_CHECK_CHARS) : null
+  let imageDataUrl = req.imageDataUrl ?? ''
+  if (!imageDataUrl && req.fromClipboard) {
+    const clipImg = await readClipboardImageDataUrl()
+    if (!clipImg) {
+      const emptyRes: OcrStemResult = {
+        ok: false,
+        id: randomUUID(),
+        text: '',
+        subject: req.subject ?? 'auto',
+        format: req.format ?? 'markdown',
+        deliveryStatus: 'error',
+        elapsedMs: 0,
+        error: '当前电脑剪贴板中没有截图或图片，请先截图（如 Win+Shift+S）后再试'
+      }
+      publishOcrResult(emptyRes)
+      return emptyRes
+    }
+    imageDataUrl = clipImg
+  } else if (!imageDataUrl && req.imagePath) {
+    const img = nativeImage.createFromPath(req.imagePath)
+    if (img.isEmpty()) {
+      const badFile: OcrStemResult = {
+        ok: false,
+        id: randomUUID(),
+        text: '',
+        subject: req.subject ?? 'auto',
+        format: req.format ?? 'markdown',
+        deliveryStatus: 'error',
+        elapsedMs: 0,
+        error: '无法读取所选图片文件，请选择有效的 PNG / JPG / WebP 图片'
+      }
+      publishOcrResult(badFile)
+      return badFile
+    }
+    imageDataUrl = `data:image/png;base64,${img.toPNG().toString('base64')}`
+  }
+
+  const speechCfg = getSubjectSpeechConfig()
+  const ocrRes = await recognizeStemImage({
+    imageDataUrl,
+    subject: req.subject ?? speechCfg.subjectMode,
+    format: req.format ?? (speechCfg.formulaFormat === 'unicode' ? 'unicode' : 'markdown'),
+    customPromptHint: req.customPromptHint,
+    userRules: speechCfg.subjectDictRules,
+    targets: resolveAvailableVisionTargets()
+  })
+
+  if (!ocrRes.ok || !ocrRes.text) {
+    publishOcrResult(ocrRes)
+    if (fromRemotePhone && ocrRes.error) {
+      showAlert({
+        id: 'ocr-error',
+        title: '拍题识公式未成功',
+        description: ocrRes.error,
+        autoHideMs: 5000
+      })
+    }
+    return ocrRes
+  }
+
+  if (delivery === 'paste') {
+    const currentFocus = await focusInfo(PASTE_CHECK_CHARS)
+    const guard = verifyTargetFocus('ocr', capturedTarget, currentFocus)
+    if (!guard.allowed) {
+      universalClipboard?.suppressText(ocrRes.text)
+      clipboard.writeText(ocrRes.text)
+      ocrRes.deliveryStatus = 'copied'
+      manualCopyAlert(ocrRes.text, '拍题公式已提取 · 已复制到剪贴板', guard.detail)
+    } else {
+      lastPastedTextForUndo = ocrRes.text
+      await pasteText(ocrRes.text)
+      ocrRes.deliveryStatus = 'pasted'
+      showAlert({
+        id: 'ocr-done',
+        title: fromRemotePhone ? '收到手机拍题公式 · 已输入光标处' : '题干与公式已粘贴',
+        autoHideMs: 2800
+      })
+    }
+  } else if (delivery === 'clipboard') {
+    universalClipboard?.suppressText(ocrRes.text)
+    clipboard.writeText(ocrRes.text)
+    ocrRes.deliveryStatus = 'copied'
+    if (fromRemotePhone) {
+      showAlert({
+        id: 'ocr-copied',
+        title: '手机拍题公式已复制到电脑剪贴板',
+        quote: ocrRes.text.replace(/\s+/g, ' ').slice(0, 80),
+        autoHideMs: 4000
+      })
+    }
+  } else {
+    ocrRes.deliveryStatus = 'preview'
+  }
+
+  publishOcrResult(ocrRes)
+  return ocrRes
 }
 
 function handleVoiceCommandAction(cmd: VoiceCommandAction): string {
@@ -727,6 +878,11 @@ async function finishPhoneDictationAudio(
         refined: false,
         timings: { firstCaptionMs, stopToFinalMs: Date.now() - stopAt }
       }
+    }
+
+    if (!out.text.trim()) {
+      setView({ kind: 'idle' })
+      return { type: 'audio.result', sessionId: sid, status: 'empty', reason: 'no_speech' }
     }
 
     // 粘贴前严格校验焦点：焦点切换或目标不可编辑时绝不执行 Ctrl+V，改为展示全文与手动复制
@@ -1153,7 +1309,8 @@ async function refineDictation(
     overrideProcessMode
   })
   publishSpeechSnapshot(res.snapshot)
-  const finalOut = applyHeardAs(res.snapshot.finalText || raw)
+  // 空结果代表过滤掉的气口或无声段，不能再用未整理的原文覆盖。
+  const finalOut = applyHeardAs(res.snapshot.finalText)
   const out: Output = {
     text: finalOut,
     prompt: raw,
@@ -1353,6 +1510,10 @@ async function processRecording(job: Job): Promise<string | null> {
         return null
       }
       out = dictRes.out
+      if (!out.text.trim()) {
+        setView({ kind: 'idle' })
+        return null
+      }
       pendingConfirm = dictRes.snapshot.pendingConfirm
     }
     const refineMs = performance.now() - t
@@ -1659,10 +1820,17 @@ function startAudioStream(onPartial?: (settled: string, tail: string) => void, e
     const model = getBailianModel()
     const showPreview = getLivePreview()
     const rules = getDb().replacements()
-    const clean = (text: string) => applyReplacements(text, rules)
+    const speech = getSubjectSpeechConfig()
+    const clean = (text: string) => {
+      const replaced = applyReplacements(text, rules)
+      return speech.enableOralCleanup && speech.processMode !== 'raw'
+        ? cleanOralFillers(replaced, speech.personalStyle)
+        : replaced
+    }
     const t0 = Date.now()
     bailianStream = createBailianStream({
       apiKey: key,
+      formatPauses: speech.enableAutoFormat && speech.processMode !== 'raw' && speech.personalStyle !== 'raw_spoken',
       model,
       vocabularyId: getCachedBailianVocabularyId(key, model),
       corpusTerms: isQwenRealtimeModel(model) ? bailianCorpusTermsForCurrentSubject() : undefined,
@@ -2271,6 +2439,15 @@ function wireIpc(): void {
   })
   ipcMain.handle(LAN_IPC.cancelPairing, () => lanServer?.cancelPairingSession())
   ipcMain.handle(LAN_IPC.revokeDevice, (_e, deviceId: string) => lanServer?.revokeDevice(deviceId) ?? false)
+  ipcMain.handle(LAN_IPC.setPrimaryDevice, (_e, deviceId: string) => {
+    if (!lanServer) throw new Error('局域网服务模块未初始化')
+    const st = lanServer.setPrimaryDevice(String(deviceId ?? ''))
+    notifyHub('settings')
+    return st
+  })
+  ipcMain.handle(LAN_IPC.usbRefresh, () => lanServer?.refreshUsbBridge() ?? null)
+  ipcMain.handle(LAN_IPC.usbEnableReverse, (_e, serial?: string) => lanServer?.enableUsbAdbReverse(serial) ?? null)
+  ipcMain.handle(LAN_IPC.usbDisableReverse, () => lanServer?.disableUsbAdbReverse() ?? null)
   // 剪贴板与文件双向互传 IPC
   ipcMain.handle(TRANSFER_IPC.getState, () => lanServer?.getTransferState() ?? null)
   ipcMain.handle(TRANSFER_IPC.setClipboardSync, (_e, enabled: boolean) => {
@@ -2296,6 +2473,40 @@ function wireIpc(): void {
       items.push(lanServer.sendTransferFileToPhone(p, preview))
     }
     return items
+  })
+  ipcMain.handle(TRANSFER_IPC.dropSendFiles, (_e, filePaths: string[]) => {
+    if (!lanServer || !lanServer.isRunning || !lanServer.isPhoneConnected) {
+      showAlert({
+        id: 'drop-no-phone',
+        title: '无法快传：当前没有在线的手机或平板',
+        description: '请先开启手机互联并保持至少一台已配对设备在线。',
+        actions: [{ label: '打开设置', action: 'add-language', primary: true }],
+        autoHideMs: 4500
+      })
+      return { ok: false, count: 0, message: '没有已连接的手机或平板' }
+    }
+    const items: TransferItem[] = []
+    for (const p of Array.isArray(filePaths) ? filePaths : []) {
+      if (!p || typeof p !== 'string') continue
+      try {
+        const preview = buildFilePreviewIfImage(p)
+        items.push(lanServer.sendTransferFileToPhone(p, preview, 'drag_drop'))
+      } catch (err) {
+        console.warn('drop send file failed', err)
+      }
+    }
+    if (items.length > 0) {
+      const onlineCount = lanServer.connectedDeviceCount
+      showAlert({
+        id: 'drop-sent',
+        title: `已拖拽快传 ${items.length} 个文件`,
+        description: onlineCount > 1 ? `已同步推送至 ${onlineCount} 台在线设备` : `已推送至 ${lanServer.getStatus().connectedDevice?.name ?? '手机'}`,
+        autoHideMs: 2800
+      })
+      notifyHub('transfer')
+      return { ok: true, count: items.length, message: `已快传 ${items.length} 个文件` }
+    }
+    return { ok: false, count: 0, message: '未能读取拖拽的文件（暂不支持直接拖入空文件夹）' }
   })
   ipcMain.handle(TRANSFER_IPC.pickAndSendFiles, async () => {
     if (!lanServer) throw new Error('局域网服务尚未初始化')
@@ -2380,6 +2591,33 @@ function wireIpc(): void {
     return next
   })
   ipcMain.handle(SPEECH_IPC.getLastResult, () => lastSpeechSnapshot)
+  ipcMain.handle(OCR_IPC.getLastResult, () => lastOcrResult)
+  ipcMain.handle(OCR_IPC.recognize, (_e, req: OcrStemRequest) => executeStemOcr(req ?? {}, false))
+  ipcMain.handle(
+    OCR_IPC.pickAndRecognize,
+    async (
+      _e,
+      opts?: { subject?: SubjectMode; format?: FormulaOutputFormat; delivery?: 'paste' | 'clipboard' | 'preview_only' }
+    ) => {
+      const win = getHub()
+      const dlgOpts = {
+        title: '选择要提取题干与公式的试卷照片或截图',
+        properties: ['openFile' as const],
+        filters: [{ name: '题目图片（PNG / JPG / WebP）', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'] }]
+      }
+      const res = win ? await dialog.showOpenDialog(win, dlgOpts) : await dialog.showOpenDialog(dlgOpts)
+      if (res.canceled || !res.filePaths[0]) return null
+      return executeStemOcr(
+        {
+          imagePath: res.filePaths[0],
+          subject: opts?.subject,
+          format: opts?.format,
+          delivery: opts?.delivery ?? 'clipboard'
+        },
+        false
+      )
+    }
+  )
   ipcMain.handle(
     SPEECH_IPC.retransform,
     async (_e, params: { rawText: string; subject?: SubjectMode; format?: FormulaOutputFormat; useAi?: boolean }) => {
@@ -3059,6 +3297,7 @@ function refreshTray(): void {
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: '打开 Saydra Link 主页', click: () => openHub('home') },
+      { label: '拍题 / 截图识公式', click: () => openHub('ocr') },
       { label: '万能剪贴板', click: () => openHub('clipboard') },
       { label: '显示历史记录', click: () => openHub('history') },
       { label: '将词汇添加到词典', click: () => openHub('dictionary') },
@@ -3256,7 +3495,8 @@ function startLanBridge(): void {
           virtualMicSinkLabel: virtualMicState.sinkLabel,
           virtualMicInputLabel: virtualMicState.pairedInputLabel,
           refineReady: Boolean(primary),
-          refineModelLabel: primary ? `${primary.endpoint.name} · ${primary.model}` : ''
+          refineModelLabel: primary ? `${primary.endpoint.name} · ${primary.model}` : '',
+          ocrReady: resolveAvailableVisionTargets().length > 0
         }
       },
       getVirtualMicState: () => ({ ...virtualMicState }),
@@ -3277,10 +3517,18 @@ function startLanBridge(): void {
             setView({ kind: 'idle' })
           }
           activeSystemMicSessionId = msg.sessionId
-          virtualMicState = { ...virtualMicState, streaming: true, error: undefined }
+          virtualMicState = {
+            ...virtualMicState,
+            streaming: true,
+            sampleRate: msg.sampleRate,
+            encoding: msg.encoding,
+            dsp: msg.dsp,
+            error: undefined
+          }
           bar?.webContents.send(LAN_IPC.vmicStart, {
             sinkDeviceId: virtualMicState.sinkDeviceId,
-            muted: virtualMicState.muted
+            muted: virtualMicState.muted,
+            sampleRate: msg.sampleRate
           })
           broadcastLanStatus()
           return { ok: true }
@@ -3347,23 +3595,23 @@ function startLanBridge(): void {
         )
         return { ok: true }
       },
-      onAudioPcm: (sessionId, purpose, samples) => {
+      onAudioPcm: (sessionId, purpose, samples, _rms, sampleRate = 16_000) => {
         if (purpose === 'system_mic') {
           if (sessionId !== activeSystemMicSessionId) return
-          // 1. 通用麦原始音频持续无损直通给虚拟播放端（如 CABLE Input），永不中断
+          // 1. 通用麦原始宽频音频（16kHz / 24kHz / 48kHz）持续无损直通给虚拟播放端（如 CABLE Input），永不中断
           bar?.webContents.send(LAN_IPC.vmicPcm, samples)
-          // 2. 仅当用户主动按下听写快捷键挂载了 parallelTap 时，才并行拷贝一份给听写识别引擎
+          // 2. 仅当用户主动按下听写快捷键挂载了 parallelTap 时，才抗混叠下采样至 16kHz 并行拷贝给听写识别引擎
           if (parallelTap) {
-            const copy = new Float32Array(samples)
-            parallelTap.chunks.push(copy)
-            parallelTap.totalSamples += copy.length
+            const pcm16k = sampleRate === 16_000 ? new Float32Array(samples) : resampleFloat32To16k(samples, sampleRate)
+            parallelTap.chunks.push(pcm16k)
+            parallelTap.totalSamples += pcm16k.length
             let sumSq = 0
-            for (let i = 0; i < copy.length; i++) sumSq += copy[i] * copy[i]
-            const rms = copy.length ? Math.sqrt(sumSq / copy.length) : 0
+            for (let i = 0; i < pcm16k.length; i++) sumSq += pcm16k[i] * pcm16k[i]
+            const rms = pcm16k.length ? Math.sqrt(sumSq / pcm16k.length) : 0
             if (rms > parallelTap.peakRms) parallelTap.peakRms = rms
-            if (rms >= 0.008) parallelTap.voicedMs += (copy.length / 16_000) * 1000
-            live?.push(copy)
-            bailianStream?.push(copy)
+            if (rms >= 0.008) parallelTap.voicedMs += (pcm16k.length / 16_000) * 1000
+            live?.push(pcm16k)
+            bailianStream?.push(pcm16k)
           }
           return
         }
@@ -3559,6 +3807,9 @@ function startLanBridge(): void {
       },
       onRemoteAck: (ack) => {
         remoteFsm.onPhoneAck(ack)
+      },
+      onOcrRecognize: async (req) => {
+        return executeStemOcr(req, true)
       },
       onDictSyncReceived: (incomingRules) => {
         const valid: SubjectDictRule[] = (Array.isArray(incomingRules) ? incomingRules : [])

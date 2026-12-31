@@ -355,6 +355,15 @@ body,
 .pill[data-mode='ask'] .glow i {
   background: radial-gradient(50% 50% at 50% 50%, rgba(0, 163, 137, 1) 0%, rgba(0, 163, 124, 0.4) 100%);
 }
+.pill[data-dropping] {
+  min-width: 96px;
+  height: 30px;
+  border-color: rgba(52, 107, 255, 0.9);
+  box-shadow:
+    0 0 0 2px rgba(52, 107, 255, 0.45),
+    0 8px 20px rgba(17, 17, 17, 0.35);
+  transform: scale(1.06);
+}
 
 /* ---------- tooltip ---------- */
 .tooltip {

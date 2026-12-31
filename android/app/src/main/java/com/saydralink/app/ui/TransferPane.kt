@@ -73,6 +73,8 @@ fun TransferModePane(
     state: AppUiState,
     onSendFromClipboard: () -> Unit,
     onPickFilesToSend: () -> Unit,
+    onTakeOcrPhoto: () -> Unit,
+    onPickOcrImage: () -> Unit,
     onCopyTextToPhone: (String) -> Unit,
     onSaveToPublic: (TransferRecord) -> Unit,
     onShareFile: (TransferRecord) -> Unit,
@@ -138,6 +140,73 @@ fun TransferModePane(
                     Icon(Icons.Default.AttachFile, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("选文件发电脑", fontSize = 13.sp, maxLines = 1)
+                }
+            }
+
+            // v0.6.0 拍题 / 截图 OCR + 数理化生 LaTeX 公式识别一键直传电脑
+            Surface(
+                color = Color(0xFFF5F3FF),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "拍题 / 选图识数理化公式 → 直传电脑光标处",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        color = Color(0xFF4C1D95)
+                    )
+                    Text(
+                        text = "自动提取题干与 LaTeX 公式（不擅自解题），直接输入电脑当前 AI 对话框或笔记软件。",
+                        fontSize = 11.sp,
+                        color = Color(0xFF5B21B6)
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = onTakeOcrPhoto,
+                            enabled = connected && !state.ocrBusy,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (state.ocrBusy) "识别中…" else "拍照识题直传", fontSize = 12.sp, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = onPickOcrImage,
+                            enabled = connected && !state.ocrBusy,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("相册选题目", fontSize = 12.sp, maxLines = 1)
+                        }
+                    }
+                    if (!state.ocrBanner.isNullOrBlank()) {
+                        Text(state.ocrBanner, fontSize = 11.sp, color = Color(0xFF1D4ED8))
+                    }
+                    if (state.lastOcrText.isNotBlank()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = state.lastOcrText,
+                                fontSize = 11.sp,
+                                color = Color(0xFF111827),
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = { onCopyTextToPhone(state.lastOcrText) }) {
+                                Text("复制", fontSize = 11.sp)
+                            }
+                        }
+                    }
                 }
             }
 

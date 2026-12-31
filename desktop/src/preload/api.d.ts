@@ -35,8 +35,11 @@ import type { ShortcutConfigV2, ShortcutDiagnostics } from '../shared/keys'
 import type {
   ActivePairingSession,
   LanStatus,
+  OcrStemRequest,
+  OcrStemResult,
   TransferItem,
   TransferState,
+  UsbBridgeStatus,
   VirtualAudioDeviceInfo
 } from '../shared/lan-types'
 import type { ModelHotwordCapability } from '../shared/hotwords'
@@ -76,6 +79,7 @@ declare global {
       onDecodeAudio(cb: (reqId: string, audio: ArrayBuffer) => void): void
       sendDecoded(reqId: string, pcm: Float32Array | null): void
       translateTo(code: string): void
+      resolveDroppedFilePaths(files: File[]): string[]
       // answer card
       onCardShow(cb: (payload: AnswerPayload) => void): void
       cardPayload(): Promise<AnswerPayload | null>
@@ -142,12 +146,16 @@ declare global {
       lanCreatePairing(): Promise<ActivePairingSession>
       lanCancelPairing(): Promise<void>
       lanRevokeDevice(deviceId: string): Promise<boolean>
+      lanSetPrimaryDevice(deviceId: string): Promise<LanStatus>
+      lanUsbRefresh(): Promise<UsbBridgeStatus | null>
+      lanUsbEnableReverse(serial?: string): Promise<UsbBridgeStatus | null>
+      lanUsbDisableReverse(): Promise<UsbBridgeStatus | null>
       onLanAudioLevel(cb: (level: number) => void): void
       // 电脑通用麦克风（虚拟音频端点输出）
       vmicSetSink(deviceId: string, label: string): Promise<LanStatus>
       vmicSetMuted(muted: boolean): Promise<LanStatus>
       vmicOpenSoundSettings(): Promise<void>
-      onVmicStart(cb: (payload: { sinkDeviceId: string; muted: boolean }) => void): void
+      onVmicStart(cb: (payload: { sinkDeviceId: string; muted: boolean; sampleRate?: number }) => void): void
       onVmicPcm(cb: (pcm: Float32Array) => void): void
       onVmicStop(cb: () => void): void
       onVmicMuted(cb: (muted: boolean) => void): void
@@ -159,6 +167,7 @@ declare global {
       transferSetClipboardSync(enabled: boolean): Promise<TransferState | null>
       transferSendText(text: string): Promise<TransferItem>
       transferSendFiles(filePaths: string[]): Promise<TransferItem[]>
+      transferDropSendFiles(filePaths: string[]): Promise<{ ok: boolean; count: number; message: string }>
       transferPickAndSendFiles(): Promise<TransferItem[]>
       transferRetryItem(id: string): Promise<TransferItem>
       transferDeleteItem(id: string): Promise<boolean>
@@ -209,6 +218,15 @@ declare global {
       speechListHotwordCapabilities(): Promise<ModelHotwordCapability[]>
       speechExportDictJson(): Promise<Result>
       speechImportDictJson(): Promise<Result>
+      // v0.6.0 拍题 / 截图 OCR + 数理化 LaTeX 公式识别直传
+      ocrRecognize(req: OcrStemRequest): Promise<OcrStemResult>
+      ocrPickAndRecognize(opts?: {
+        subject?: SubjectMode
+        format?: FormulaOutputFormat
+        delivery?: 'paste' | 'clipboard' | 'preview_only'
+      }): Promise<OcrStemResult | null>
+      ocrGetLastResult(): Promise<OcrStemResult | null>
+      onOcrResultChanged(cb: (res: OcrStemResult | null) => void): void
     }
   }
 }

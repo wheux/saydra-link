@@ -1,0 +1,231 @@
+name: Saydra Link Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: '从 main 发布当前版本（默认仅构建）'
+        type: boolean
+        default: false
+      allow_legacy_debug_compat:
+        description: '使用已保存的旧版 Debug 密钥，并校验旧版证书指纹'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows Installer & Portable Package
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Download local SenseVoice int8 model
+        shell: pwsh
+        run: |
+          $modelName = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09"
+          $destRoot = "desktop/data/models"
+          New-Item -ItemType Directory -Force -Path $destRoot | Out-Null
+          $archive = "$env:TEMP/$modelName.tar.bz2"
+          Invoke-WebRequest -Uri "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$modelName.tar.bz2" -OutFile $archive
+          tar -xjf $archive -C $destRoot
+          foreach ($name in 'model.int8.onnx', 'tokens.txt') {
+            if (!(Test-Path "$destRoot/$modelName/$name")) { throw "Missing $name" }
+          }
+
+      - name: Install, verify & build Windows packages
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          npm ci
+          npm run check:rules
+          npm run typecheck
+          npm run test:v060
+          npm run dist
+
+      - name: Package Portable ZIP (with portable.flag)
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          $pkg = Get-Content package.json | ConvertFrom-Json
+          $ver = $pkg.version
+          $unpacked = "output/installer/win-unpacked"
+          if (!(Test-Path $unpacked)) { throw "Missing $unpacked" }
+          Set-Content -Path "$unpacked/portable.flag" -Value "portable" -Encoding UTF8
+          Compress-Archive -Path "$unpacked/*" -DestinationPath "output/installer/SaydraLink-Portable-$ver-win-x64.zip" -Force
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-assets
+          path: |
+            desktop/output/installer/*.exe
+            desktop/output/installer/*.blockmap
+            desktop/output/installer/latest.yml
+            desktop/output/installer/*.zip
+
+  build-android:
+    name: Build Signed Android APK & SHA-256 Update Manifest
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.manifest.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run Android unit tests
+        working-directory: android
+        run: ./gradlew testDebugUnitTest --no-daemon
+
+      # PR #1 · 旧版必须复用原签名文件，临时 runner 的 Debug 密钥无法覆盖已安装的 APK。
+      - name: Build and verify signed APK
+        working-directory: android
+        env:
+          LEGACY: ${{ inputs.allow_legacy_debug_compat || 'false' }}
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          LEGACY_B64: ${{ secrets.ANDROID_LEGACY_KEYSTORE_BASE64 }}
+          LEGACY_CERT: ${{ vars.ANDROID_LEGACY_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keyfile="$RUNNER_TEMP/saydra-release.jks"
+          trap 'rm -f -- "$keyfile" keystore.properties' EXIT
+          if [[ "$LEGACY" == true ]]; then
+            : "${LEGACY_B64:?Missing original Android debug keystore}"
+            : "${LEGACY_CERT:?Missing original signing certificate SHA-256}"
+            KEYSTORE_B64="$LEGACY_B64"
+            STORE_PASS=android
+            KEY_ALIAS=androiddebugkey
+            KEY_PASS=android
+          fi
+          : "${KEYSTORE_B64:?Missing keystore}" "${STORE_PASS:?Missing password}"
+          : "${KEY_ALIAS:?Missing key alias}" "${KEY_PASS:?Missing key password}"
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$keyfile"
+          python3 - "$keyfile" <<'PY'
+          import os, sys
+          from pathlib import Path
+          props = dict(storeFile=sys.argv[1], legacy=os.environ['LEGACY'],
+                       storePassword=os.environ['STORE_PASS'], keyAlias=os.environ['KEY_ALIAS'],
+                       keyPassword=os.environ['KEY_PASS'])
+          def escape(value):
+              data = value.encode('utf-16-be')
+              return ''.join('\\u' + data[i:i+2].hex() for i in range(0, len(data), 2))
+          Path('keystore.properties').write_text(''.join(f'{k}={escape(v)}\n' for k,v in props.items()))
+          PY
+          unset KEYSTORE_B64 LEGACY_B64 STORE_PASS KEY_PASS KEY_ALIAS
+          ./gradlew assembleRelease --no-daemon
+          apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          certs=$("$apksigner" verify --print-certs app/build/outputs/apk/release/app-release.apk)
+          if [[ "$LEGACY" == true ]]; then
+            actual=$(awk '/^Signer #1 certificate SHA-256 digest:/ {print $NF}' <<< "$certs")
+            expected=$(tr -d ':[:space:]' <<< "$LEGACY_CERT")
+            [[ "$expected" =~ ^[0-9a-fA-F]{64}$ && "${actual,,}" == "${expected,,}" ]] || {
+              echo '::error::签名证书和旧版不同，禁止发布'
+              exit 1
+            }
+          fi
+
+      - name: Generate android-update.json with strict 64-char SHA-256
+        id: manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-android
+          VER_NAME=$(grep -oP 'versionName\s*=\s*"\K[^"]+' android/app/build.gradle.kts)
+          VER_CODE=$(grep -oP 'versionCode\s*=\s*\K\d+' android/app/build.gradle.kts)
+          RAW_APK=$(find android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          APK_NAME="SaydraLink-${VER_NAME}-release.apk"
+          cp "$RAW_APK" "dist-android/${APK_NAME}"
+          SHA256=$(sha256sum "dist-android/${APK_NAME}" | awk '{print $1}')
+          TAG_NAME="v${VER_NAME}"
+          [[ "$VER_NAME" == "$(node -p "require('./desktop/package.json').version")" ]]
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$TAG_NAME" ]]; then
+            echo '::error::Git 标签与应用版本不匹配'
+            exit 1
+          fi
+          echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          REPO="${GITHUB_REPOSITORY}"
+          APK_URL="https://github.com/${REPO}/releases/download/${TAG_NAME}/${APK_NAME}"
+          HTML_URL="https://github.com/${REPO}/releases/tag/${TAG_NAME}"
+          NOTES_FILE="desktop/docs/release/notes-${VER_NAME}.md"
+          node -e '
+            const fs = require("fs");
+            const notesPath = process.argv[1];
+            const lines = fs.existsSync(notesPath)
+              ? fs.readFileSync(notesPath, "utf8").split(/\r?\n/).map(s => s.replace(/^[-*]\s*/, "").trim()).filter(Boolean)
+              : [];
+            const manifest = {
+              versionCode: Number(process.argv[2]),
+              versionName: process.argv[3],
+              apkFileName: process.argv[4],
+              apkUrl: process.argv[5],
+              sha256: process.argv[6],
+              htmlUrl: process.argv[7],
+              notes: lines
+            };
+            fs.writeFileSync("dist-android/android-update.json", JSON.stringify(manifest, null, 2));
+          ' "$NOTES_FILE" "$VER_CODE" "$VER_NAME" "$APK_NAME" "$APK_URL" "$SHA256" "$HTML_URL"
+          cat dist-android/android-update.json
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release-assets
+          path: dist-android/*
+
+  publish-release:
+    name: Publish GitHub Release with SHA256SUMS
+    if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.publish)
+    permissions:
+      contents: write
+    needs:
+      - build-windows
+      - build-android
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-bundle
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-bundle
+        run: sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build-android.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          files: release-bundle/*

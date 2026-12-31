@@ -1,7 +1,11 @@
 package com.saydralink.app.network
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.Base64
+import com.saydralink.app.data.OcrRecognizeResult
 import com.saydralink.app.data.PairedHost
 import com.saydralink.app.data.TransferKind
 import com.saydralink.app.data.TransferStore
@@ -11,6 +15,7 @@ import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.Request
 import okhttp3.RequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
 import org.json.JSONObject
 import java.io.File
@@ -340,6 +345,76 @@ object TransferHttpClient {
                 resumeMeta.delete()
                 onProgress(actualLen, maxOf(remoteTotalSize, actualLen))
                 DownloadResult(localFile = finalTarget, size = actualLen, sha256 = actualSha)
+            }
+        }
+    }
+
+    /**
+     * v0.6.0 手机拍题 / 选图多模态 OCR + 数理化生 LaTeX 公式识别直传电脑：
+     * 自动将高像素相机照片按最长边 <= 1600px 等比缩放压缩为清晰 JPEG DataURL，经指纹钉扎 TLS 1.3 发往电脑端提取并粘贴。
+     */
+    suspend fun recognizeStemOcrFromUri(
+        context: Context,
+        host: PairedHost,
+        imageUri: Uri,
+        subject: String,
+        format: String,
+        delivery: String = "paste"
+    ): Result<OcrRecognizeResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val rawBytes = context.contentResolver.openInputStream(imageUri)?.use { it.readBytes() }
+                ?: error("无法读取所选题目图片")
+            if (rawBytes.isEmpty()) error("题目图片内容为空")
+
+            val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+                ?: error("无法解码该图片格式，请选择 JPG / PNG / WebP 图片")
+            val maxSide = maxOf(decoded.width, decoded.height)
+            val scaled = if (maxSide > 1600) {
+                val ratio = 1600f / maxSide.toFloat()
+                val nw = (decoded.width * ratio).toInt().coerceAtLeast(1)
+                val nh = (decoded.height * ratio).toInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(decoded, nw, nh, true)
+            } else {
+                decoded
+            }
+            val jpegOut = java.io.ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, 86, jpegOut)
+            if (scaled !== decoded) scaled.recycle()
+            decoded.recycle()
+
+            val b64 = Base64.encodeToString(jpegOut.toByteArray(), Base64.NO_WRAP)
+            val dataUrl = "data:image/jpeg;base64,$b64"
+
+            val payload = JSONObject().apply {
+                put("imageDataUrl", dataUrl)
+                put("subject", subject)
+                put("format", format)
+                put("delivery", delivery)
+            }.toString()
+
+            val client = PinnedTlsFactory.buildPinnedClient(host.certFingerprint, readTimeoutSec = 45)
+            val req = Request.Builder()
+                .url("https://${host.activeIp}:${host.port}/api/v1/ocr/recognize")
+                .header("Authorization", "Bearer ${host.deviceToken}")
+                .header("X-Device-Id", host.deviceId)
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+                .build()
+
+            client.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                val js = runCatching { JSONObject(bodyStr) }.getOrDefault(JSONObject())
+                val ok = resp.isSuccessful && js.optBoolean("ok", false)
+                if (!ok) {
+                    val errMsg = js.optString("error").ifBlank { "识别未成功（HTTP ${resp.code}）" }
+                    error(errMsg)
+                }
+                OcrRecognizeResult(
+                    ok = true,
+                    text = js.optString("text", ""),
+                    deliveryStatus = js.optString("deliveryStatus", delivery),
+                    modelUsed = js.optString("modelUsed", ""),
+                    elapsedMs = js.optLong("elapsedMs", 0L)
+                )
             }
         }
     }
