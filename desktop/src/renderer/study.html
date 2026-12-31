@@ -10,13 +10,13 @@ button:hover{background:#e4eee8}button:focus-visible{outline:3px solid #de9854}
 section{background:white;border:1px solid #dae3dc;border-radius:20px;padding:18px;margin:12px 0}
 article{min-height:78px;display:grid;place-items:center;font-size:24px;line-height:1.6;white-space:pre-line;text-align:center}
 progress{width:100%;accent-color:#13735e;height:7px}nav{justify-content:center}footer{margin-top:14px}button:disabled{opacity:.45;cursor:default}#notice{font-size:14px;min-height:22px}#echo{border-color:#278579}#done:enabled{background:#a93422;color:white}#rate{min-width:54px;text-align:center}
-#study-reveal{margin-left:auto}p{color:#586e69;overflow-wrap:anywhere}
+button[aria-pressed=true]{color:white;background:#15564b}#study-none{margin-left:auto}p{color:#586e69;overflow-wrap:anywhere}
 </style></head><body><main>
 <header><h1>英语精听</h1><button id="load">选择音频与字幕</button><input id="files" hidden type="file" multiple accept="audio/*,.srt,.lrc"></header>
-<p id="info">同时选择一份音频和它的 SRT 或 LRC 字幕。材料仅在本窗口使用。</p>
+<p id="info">同时选择一份音频和它的 SRT 或 LRC 字幕。材料仅在本窗口使用。双语字幕请在同一时间段内分行，或写成 Hello | 你好。仅显示已有字幕，不自动翻译。</p>
 <section><small id="count">单句精听　/　句末自动暂停</small>
 <article id="caption">请选择学习材料</article><progress id="progress" max="1" value="0"></progress>
-<footer><button id="study-slower">−</button><span id="rate">1.0×</span><button id="study-faster">＋</button><button id="study-reveal">显示原文</button></footer></section>
+<footer><button id="study-slower">−</button><span id="rate">1.0×</span><button id="study-faster">＋</button><button id="study-none">全隐藏</button><button id="study-original">只看原文</button><button id="study-translated">只看译文</button><button id="study-both">双语</button></footer></section>
 <nav><button id="study-previous">上一句</button><button id="study-play">播放</button><button id="study-repeat">重听本句</button><button id="study-next">下一句</button></nav>
 <footer><button title="需先在 iPad 开启通用麦。听完原音会自动开始录音。" id="echo">听后跟读</button><button id="done" disabled>结束录音</button>
 <button id="mine">我的录音</button><button id="compare">连续对比</button><button id="export">导出给 Gemini</button></footer>

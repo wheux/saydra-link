@@ -16,5 +16,13 @@ export function parseCues(input:string,duration:number) {
     }
   }
   const sorted=cues.filter(c=>c.text && c.start<duration && c.end>c.start).sort((a,b)=>a.start-b.start)
-  return sorted.map((c,j)=>({...c,end:Math.min(duration,c.end,sorted[j+1]?.start??duration)})).filter(c=>c.end>c.start)
+  // Keep bilingual LRC lines sharing a timestamp in the same cue.
+  const grouped:typeof cues=[]
+  for(const cue of sorted){
+    const last=grouped[grouped.length-1]
+    if(last && last.start===cue.start && last.end===cue.end){
+      if(!last.text.split('\n').includes(cue.text))last.text+='\n'+cue.text
+    }else grouped.push(cue)
+  }
+  return grouped.map((c,j)=>({...c,end:Math.min(duration,c.end,grouped[j+1]?.start??duration)})).filter(c=>c.end>c.start)
 }

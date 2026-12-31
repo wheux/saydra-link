@@ -16,6 +16,7 @@ import {
   BrowserWindow
 } from 'electron'
 import { randomUUID } from 'node:crypto'
+import { dailyState, isMode, syncDailyCaptions } from '../shared/captions'
 import { cpSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { appendFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
@@ -3362,7 +3363,12 @@ function refreshTray(): void {
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: '英语精听', click: openStudy },
-      { label: '允许每日英语前台遥控', visible: process.platform==='win32', type:'checkbox', checked:dailyAllowed, click:item=>{dailyAllowed=item.checked} },
+      { label: '每日英语听力遥控', visible: process.platform==='win32', submenu: [
+        { label: '关闭', type:'radio', checked:dailyMode==='off', click:()=>{dailyMode='off'} },
+        { label: '仅前台', type:'radio', checked:dailyMode==='foreground', click:()=>{dailyMode='foreground'} },
+        { label: '纯后台播放 / 暂停（实验性）', type:'radio', checked:dailyMode==='background', click:()=>{dailyMode='background'} },
+        { label: '临时切窗遥控（操作后切回）', type:'radio', checked:dailyMode==='assist', click:()=>{dailyMode='assist'} }
+      ] },
       { label: '打开 Saydra Link 主页', click: () => openHub('home') },
       { label: '拍题 / 截图识公式', click: () => openHub('ocr') },
       { label: '万能剪贴板', click: () => openHub('clipboard') },
@@ -3380,15 +3386,63 @@ function refreshTray(): void {
 }
 
 
-let dailyAllowed=false
+type DailyMode='off'|'foreground'|'background'|'assist'
+let dailyMode:DailyMode='off'
 let dailyPending=false
+const dailyErrors:Record<string,string>={
+  closed:'请先启动每日英语听力',
+  noWindow:'请先打开每日英语听力主窗口',
+  typing:'请松开按键，停止输入半秒后再试',
+  focus:'无法切换到每日英语听力，已停止操作',
+  restore:'未能切回原窗口，请核对播放状态后手动切回',
+  noSession:'请在每日英语听力中先播放一次，建立 Windows 媒体会话',
+  ambiguous:'检测到多个每日英语听力会话，请只保留一个播放器',
+  busy:'播放器暂时无法播放或暂停，请等加载完成',
+  unsupported:'纯后台模式不支持此操作，请在电脑托盘选择临时切窗遥控或仅前台',
+  rejected:'每日英语听力未接受指令，请检查播放状态',
+  unconfirmed:'未确认播放状态变化，请检查播放器或选择临时切窗遥控',
+  mediaError:'无法确认 Windows 媒体会话，请检查播放器状态'
+}
 async function dailyCommand(action:string):Promise<string>{
-  if(!dailyAllowed || process.platform!=='win32')return '请在电脑托盘允许每日英语遥控'
+  if(dailyMode==='off' || process.platform!=='win32')return '请在电脑托盘启用每日英语听力遥控'
   if(dailyPending)return '正在处理上一条指令'
   dailyPending=true
   try {
-    const result=await helperCall('daily',{action},1500)
-    return result?.accepted?'':'请切到每日英语听力主窗口并松开修饰键'
+    const mode=dailyMode
+    const background=mode==='background'
+    const command=background?'dailyBackground':mode==='assist'?'dailyAssist':'daily'
+    const send=async(key:string)=>{
+      if(dailyMode!==mode)return '遥控模式已更改'
+      const result=await helperCall(command,{action:key},mode==='foreground'?1500:3000)
+      if(!result)return '遥控超时或不可用，请核对播放器状态'
+      if(result.accepted)return ''
+      return mode!=='foreground' ? dailyErrors[result.reason]??dailyErrors.mediaError : '请切到每日英语听力主窗口并松开修饰键'
+    }
+    const single=action.startsWith('single.')
+    const target=single?action.slice(7):action
+    if(!isMode(target))return await send(action)
+    if(background)return dailyErrors.unsupported
+    const read=async()=>{
+      try{
+        const raw=await readFile(join(app.getPath('appData'),'ting_en','config.json'),'utf8')
+        const prefs=JSON.parse(raw.replace(/^\uFEFF/,''))
+        if(!prefs || typeof prefs!=='object' || Array.isArray(prefs) || !('originMode' in prefs || 'transMode' in prefs || 'jingtingTransMode' in prefs))return
+        // This player version omits default values in config.json.
+        const transMode=prefs.transMode===undefined?'normal':prefs.transMode
+        return dailyState({
+          originMode:prefs.originMode===undefined?'origin_normal':prefs.originMode,
+          transMode,
+          jingtingTransMode:prefs.jingtingTransMode===undefined?transMode:prefs.jingtingTransMode
+        },single)
+      }catch{return undefined}
+    }
+    let sent=false
+    return await syncDailyCaptions(target,read,async key=>{
+      // Wait for our own previous key release to pass the input-idle guard.
+      if(sent && mode==='assist')await new Promise(resolve=>setTimeout(resolve,380))
+      sent=true
+      return send(key)
+    })
   } finally { dailyPending=false }
 }
 let studyWindow: BrowserWindow | null = null

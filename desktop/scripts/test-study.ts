@@ -1,3 +1,4 @@
+import {dailyState,difference,modes,renderCaption,syncDailyCaptions} from '../src/shared/captions'
 import {wav,reviewIndex} from '../src/renderer/study-audio'
 import assert from 'node:assert/strict'
 import {parseCues} from '../src/renderer/study-cues'
@@ -11,3 +12,64 @@ assert.equal(reviewIndex([0,3],3),0)
 assert.equal(reviewIndex([0,3],0),3)
 assert.equal(wav([new Float32Array(16000)],16000).size,32044)
 console.log('PASS SRT/LRC timing, repeats, overlaps and invalid input')
+
+const bilingual='Hello!\n你好！'
+for(const cue of [
+  parseCues('1\n00:00:01,000 --> 00:00:03,000\n'+bilingual,4)[0],
+  parseCues('[00:01]Hello!\n[00:01]你好！\n[00:03]Next',4)[0]
+]){
+  assert.deepEqual(cue,{start:1,end:3,text:bilingual})
+  assert.equal(renderCaption(cue.text,'original'),'Hello!')
+  assert.equal(renderCaption(cue.text,'translated'),'你好！')
+  assert.equal(renderCaption(cue.text,'both'),bilingual)
+  assert.equal(renderCaption(cue.text,'none'),'原文与译文已隐藏')
+}
+assert.equal(renderCaption('Hello! ｜ 你好！','both'),bilingual)
+assert.equal(renderCaption('NASA | 美国 NASA','translated'),'美国 NASA')
+assert.match(renderCaption('Hello','translated'),/没有中文/)
+assert.match(renderCaption('你好','original'),/没有独立/)
+for(const mode of ['original','translated'] as const)
+  assert.match(renderCaption('Hello 你好',mode),/混排/)
+assert.equal(renderCaption('Hello 你好','both'),'Hello 你好')
+const flags={none:[false,false],original:[true,false],translated:[false,true],both:[true,true]}
+const singleValues={none:'hideOrigTrans',original:'hide',translated:'only',both:'normal'}
+for(const current of modes){
+  const [orig,tr]=flags[current]
+  assert.equal(dailyState({jingtingTransMode:singleValues[current]},true),current)
+  assert.equal(dailyState({originMode:orig?'origin_normal':'origin_hide',transMode:tr?'normal':'hide'},false),current)
+  for(const target of modes){
+    const [wantOrig,wantTr]=flags[target]
+    assert.equal(difference(current,target),orig!==wantOrig?'reveal':tr!==wantTr?'translation':null)
+  }
+}
+for(const prefs of [{},{transMode:'normal'},{originMode:'origin_normal'},{originMode:'custom',transMode:'normal'},{originMode:'origin_hide',transMode:'mask'}]){
+  assert.equal(dailyState(prefs,false),undefined)
+  assert.equal(dailyState(prefs,true),undefined)
+}
+assert.equal(dailyState({jingtingTransMode:'custom',transMode:'normal'},true),undefined)
+console.log('PASS bilingual cues, caption rendering, daily state and all 16 first actions')
+async function checkDailySync(){
+  for(const start of modes)for(const target of modes){
+    let state=start
+    let sent=0
+    const error=await syncDailyCaptions(target,async()=>state,async key=>{
+      sent++
+      const [orig,tr]=flags[state]
+      state=modes.find(m=>flags[m][0]===(key==='reveal'?!orig:orig) && flags[m][1]===(key==='translation'?!tr:tr))!
+      return ''
+    },async()=>{})
+    assert.equal(error,'')
+    assert.equal(state,target)
+    assert.equal(sent,flags[start].filter((v,i)=>v!==flags[target][i]).length)
+  }
+  let sent=0
+  const send=async()=>{sent++;return ''}
+  assert.ok(await syncDailyCaptions('both',async()=>undefined,send))
+  assert.equal(sent,0)
+  assert.ok(await syncDailyCaptions('both',async()=>'none',send,async()=>{}))
+  assert.equal(sent,1)
+  assert.ok(await syncDailyCaptions('both',async()=>sent===1?'none':'translated',send,async()=>{}))
+  assert.equal(sent,2)
+  console.log('PASS verified caption transitions and stop on stale or unexpected state')
+}
+checkDailySync().catch(error=>{console.error(error);process.exitCode=1})

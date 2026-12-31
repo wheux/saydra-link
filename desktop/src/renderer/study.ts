@@ -4,15 +4,17 @@ const el=(id:string)=>document.getElementById(id)!
 const track=el('track') as HTMLAudioElement
 const files=el('files') as HTMLInputElement
 let cues:ReturnType<typeof parseCues>=[]
-let index=0, visible=false, epoch=0, frame=0, url=''
+import {modes,renderCaption,type CaptionMode} from '../shared/captions'
+let captions:CaptionMode='none'
+let index=0, epoch=0, frame=0, url=''
 function render(){
   const cue=cues[index]
   el('study-play').textContent=track.paused?'播放':'暂停'
-  el('study-reveal').textContent=visible?'隐藏原文':'显示原文'
+  for(const mode of modes)el('study-'+mode).setAttribute('aria-pressed',String(captions===mode))
   el('rate').textContent=track.playbackRate.toFixed(1)+'×'
   if(!cue)return
   el('count').textContent=(index+1)+' / '+cues.length+'　·　句末自动暂停　·　重听 '+(counts[index]||0)+' 次'
-  el('caption').textContent=visible?cue.text:'原文已隐藏'
+  el('caption').textContent=renderCaption(cue.text,captions)
 }
 function tick(){
   cancelAnimationFrame(frame)
@@ -34,7 +36,7 @@ function play(){
 function choose(n:number){
   if(n<0||n>=cues.length)return
   interrupt()
-  if(index!==n){visible=false;resetTake();notice("")}
+  if(index!==n){captions="none";resetTake();notice("")}
   index=n;save();update()
   track.currentTime=cues[n].start
   tick();render();play()
@@ -49,7 +51,7 @@ files.onchange=async()=>{
   const current=++epoch
   interrupt();resetTake()
   lesson='saydra:study:'+JSON.stringify([media.name,media.lastModified,media.size,sub.name,sub.lastModified,sub.size])
-  track.pause(); cues=[];visible=false;index=0
+  track.pause(); cues=[];captions="none";index=0
   track.removeAttribute('src');track.load()
   if(url)URL.revokeObjectURL(url)
   el('caption').textContent='读取中…'
@@ -76,7 +78,8 @@ const actions:Record<string,()=>void>={
     else if(track.currentTime>=cue.end || track.currentTime<cue.start)choose(index)
     else play()
   },
-  reveal:()=>{visible=!visible;render()},
+  reveal:()=>{captions=captions==='none'?'original':'none';render()},
+  ...Object.fromEntries(modes.map(mode=>[mode,()=>{captions=mode;render()}])),
   slower:()=>{track.playbackRate=Math.max(.5,track.playbackRate-.1);render()},
   faster:()=>{track.playbackRate=Math.min(2,track.playbackRate+.1);render()}
 }
@@ -211,7 +214,7 @@ Object.assign(actions,{
  review:()=>{
   const n=reviewIndex(Object.keys(stars).map(Number).sort((a,b)=>a-b),index)
   if(n===undefined){notice('还没有收藏的句子。');return}
-  visible=false;choose(n)
+  captions="none";choose(n)
  },
  clear:()=>{
   if(!confirm('清除本课的收藏、进度、重听统计和临时录音？'))return
@@ -224,7 +227,7 @@ function dispatch(action:string){
  if(action==='disconnect'){if(task==='recording')finish();else interrupt();notice('通用麦已断开');return}
  if(!Object.hasOwn(actions,action))return
  if(!cues.length){notice('请先导入音频和字幕。');return}
- if(task!=='idle'&&!['done','play','reveal','star'].includes(action)){notice('请先结束当前练习。');return}
+ if(task!=='idle'&&!['done','play','reveal','star',...modes].includes(action)){notice('请先结束当前练习。');return}
  if(action==='play'&&task==='recording'){finish();return}
  if(action==='play'&&task!=='idle'){interrupt();notice('练习已取消');return}
  actions[action]()

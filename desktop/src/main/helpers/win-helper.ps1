@@ -22,6 +22,73 @@ public static class ReaHelper {
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr hwnd, int command);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [StructLayout(LayoutKind.Sequential)]
+    struct LastInput { public uint size, tick; }
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInput last);
+    static bool DailyIdle() {
+        var last=new LastInput {size=8};
+        if (!GetLastInputInfo(ref last) || unchecked((uint)Environment.TickCount-last.tick)<350) return false;
+        for(int key=1;key<255;key++) if(GetAsyncKeyState(key)<0) return false;
+        return true;
+    }
+    static bool WaitForFocus(IntPtr hwnd) {
+        for(int i=0;i<20;i++) {
+            if(GetForegroundWindow()==hwnd) return true;
+            System.Threading.Thread.Sleep(10);
+        }
+        return GetForegroundWindow()==hwnd;
+    }
+    public static string DailyAssist(string action) {
+        IntPtr target=IntPtr.Zero;
+        foreach(var process in System.Diagnostics.Process.GetProcessesByName("ting_en")) {
+            using(process) {
+                IntPtr window=process.MainWindowHandle;
+                if(window==IntPtr.Zero) continue;
+                if(target!=IntPtr.Zero) return "ambiguous";
+                target=window;
+            }
+        }
+        if(target==IntPtr.Zero) return "noWindow";
+        IntPtr previous=GetForegroundWindow();
+        uint owner;
+        if(previous==IntPtr.Zero || GetWindowThreadProcessId(previous,out owner)==0) return "focus";
+        if(!DailyIdle()) return "typing";
+        if(previous==target) return Daily(action)?"sent":"focus";
+        bool minimized=IsIconic(target);
+        string result="focus";
+        try {
+            if(GetForegroundWindow()!=previous) return "focus";
+            if(minimized) {
+                ShowWindowAsync(target,9);
+                for(int i=0;i<20 && IsIconic(target);i++) System.Threading.Thread.Sleep(10);
+                if(IsIconic(target)) return "focus";
+            }
+            IntPtr now=GetForegroundWindow();
+            if(now!=previous && now!=target) return "focus";
+            if(now!=target) SetForegroundWindow(target);
+            if(WaitForFocus(target)) {
+                System.Threading.Thread.Sleep(65);
+                if(!DailyIdle()) result="typing";
+                else if(GetForegroundWindow()==target && Daily(action)) {
+                    result="sent";
+                    System.Threading.Thread.Sleep(105);
+                }
+            }
+        } finally {
+            uint check;
+            if(GetForegroundWindow()==target && IsWindowVisible(previous) &&
+               GetWindowThreadProcessId(previous,out check)!=0 && check==owner) {
+                SetForegroundWindow(previous);
+                if(!WaitForFocus(previous)) result="restore";
+            }
+            if(minimized && GetForegroundWindow()==previous && !IsIconic(target)) ShowWindowAsync(target,7);
+        }
+        return result;
+    }
     public static bool Daily(string action) {
         byte vk;
         switch (action) {
@@ -31,6 +98,7 @@ public static class ReaHelper {
             case "slower": vk=189; break;
             case "faster": vk=187; break;
             case "reveal": vk=79; break;
+            case "translation": vk=84; break;
             default: return false;
         }
         IntPtr hwnd=GetForegroundWindow();
@@ -181,6 +249,78 @@ public static class ReaHelper {
 }
 '@
 
+# Windows media sessions are addressed by app ID. Never use GetCurrentSession:
+# another app (often a browser) may own the system media keys.
+function Wait-DailyOperation($operation, $resultType) {
+    $method = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetParameters().Count -eq 1 -and
+        $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+    } | Select-Object -First 1
+    $task = $method.MakeGenericMethod($resultType).Invoke($null, @($operation))
+    if (!$task.Wait(900)) { throw 'media timeout' }
+    return $task.GetAwaiter().GetResult()
+}
+
+function Get-DailyPlayback {
+    try {
+        $path = Join-Path $env:APPDATA 'ting_en/config.json'
+        $value = ([IO.File]::ReadAllText($path) | ConvertFrom-Json).isPlaying
+        # The player writes strings. A PowerShell cast of "false" to bool is true.
+        if ([string]$value -eq 'true') { return 'Playing' }
+        if ([string]$value -eq 'false') { return 'Paused' }
+    } catch {}
+    return 'Unknown'
+}
+
+function Invoke-DailyMedia($action, $sessions) {
+    $targets = @($sessions | Where-Object { $_.SourceAppUserModelId -eq 'ting_en.exe' })
+    if (!$targets.Count) { return 'noSession' }
+    if ($targets.Count -ne 1) { return 'ambiguous' }
+    $player = $targets[0]
+    $info = $player.GetPlaybackInfo()
+    $controls = $info.Controls
+    # Next/Previous on this app change articles, not sentences.
+    if ($action -eq 'play') {
+        $actual = Get-DailyPlayback
+        if ($actual -eq 'Playing' -and $controls.IsPauseEnabled) {
+            $expected = 'Paused'
+            $op = $player.TryPauseAsync()
+        } elseif ($actual -eq 'Paused' -and ($controls.IsPlayEnabled -or $controls.IsPlayPauseToggleEnabled)) {
+            $expected = 'Playing'
+            $op = $player.TryPlayAsync()
+        } else { return 'busy' }
+    } elseif ($action -in 'back','forward' -and $controls.IsPlaybackPositionEnabled) {
+        $timeline = $player.GetTimelineProperties()
+        $pos = $timeline.Position.TotalSeconds
+        if ($info.PlaybackStatus -eq 'Playing') {
+            $age = ([DateTimeOffset]::UtcNow - $timeline.LastUpdatedTime).TotalSeconds
+            $rate = if ($null -eq $info.PlaybackRate) { 1 } else { $info.PlaybackRate }
+            $pos += $age * $rate
+        }
+        $delta = if ($action -eq 'back') { -5 } else { 5 }
+        $ticks = [TimeSpan]::FromSeconds($pos + $delta).Ticks
+        if ($timeline.MaxSeekTime -le $timeline.MinSeekTime) { return 'unsupported' }
+        $op = $player.TryChangePlaybackPositionAsync([Math]::Max($timeline.MinSeekTime.Ticks,[Math]::Min($timeline.MaxSeekTime.Ticks,$ticks)))
+    } else { return 'unsupported' }
+    if (!(Wait-DailyOperation $op ([bool]))) { return 'rejected' }
+    if ($action -ne 'play') { return 'sent' }
+    for ($i=0; $i -lt 10; $i++) {
+        if ((Get-DailyPlayback) -eq $expected) { return 'sent' }
+        Start-Sleep -Milliseconds 70
+    }
+    return 'unconfirmed'
+}
+
+function Invoke-DailyBackground([string]$action) {
+    if (!(Get-Process -Name ting_en -ErrorAction SilentlyContinue)) { return 'closed' }
+    try {
+        Add-Type -AssemblyName System.Runtime.WindowsRuntime
+        $type = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime]
+        $manager = Wait-DailyOperation ($type::RequestAsync()) $type
+        return Invoke-DailyMedia $action ($manager.GetSessions())
+    } catch { return 'mediaError' }
+}
+
 function Reply($obj) {
     [Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress -Depth 4))
     [Console]::Out.Flush()
@@ -198,6 +338,23 @@ while ($true) {
         $id = $req.id
         $before = if ($req.before) { [int]$req.before } else { 0 }
         switch ($req.cmd) {
+            'dailyAssist' {
+                $initial = if ($req.action -eq 'play') { Get-DailyPlayback }
+                $reason = [ReaHelper]::DailyAssist([string]$req.action)
+                if ($reason -eq 'sent' -and $initial -in 'Playing','Paused') {
+                    $reason = 'unconfirmed'
+                    for ($i=0; $i -lt 9; $i++) {
+                        $observed = Get-DailyPlayback
+                        if ($observed -ne 'Unknown' -and $observed -ne $initial) { $reason='sent'; break }
+                        Start-Sleep -Milliseconds 60
+                    }
+                }
+                $out = @{ accepted = ($reason -eq 'sent'); reason = $reason }
+            }
+            'dailyBackground' {
+                $reason = Invoke-DailyBackground ([string]$req.action)
+                $out = @{ accepted = ($reason -eq 'sent'); reason = $reason }
+            }
             'daily' { $out = @{ accepted = [ReaHelper]::Daily([string]$req.action) } }
             'focus' { $out = [ReaHelper]::Focus($before, $false) }
             'watch' { $out = [ReaHelper]::Focus($before, $true) }

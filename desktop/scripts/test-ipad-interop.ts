@@ -364,8 +364,14 @@ async function main() {
     assert.ok(await command(androidWs,'daily.play'))
     assert.ok(await command(ipadWs,'daily.invalid'))
     assert.equal(await command(ipadWs,'daily.play'),'')
+    const remoteActions=['daily.previous','daily.next','daily.slower','daily.faster','daily.back','daily.forward','daily.translation','daily.reveal',
+      ...['','daily.','daily.single.'].flatMap(prefix=>['none','original','translated','both'].map(mode=>prefix+mode))]
+    for(const action of remoteActions)assert.equal(await command(ipadWs,action),'')
+    assert.ok(await command(androidWs,'daily.single.both'))
+    assert.ok(await command(ipadWs,'daily.single.play'))
+    assert.ok(await command(ipadWs,'daily.single.invalid'))
     for(const action of ['echo','done','compare','star','review']) assert.equal(await command(ipadWs,action),'')
-    assert.deepEqual(controls,['begin','repeat','finish','daily.play','echo','done','compare','star','review'])
+    assert.deepEqual(controls,['begin','repeat','finish','daily.play',...remoteActions,'echo','done','compare','star','review'])
     assert.equal(server.isPhoneRecording,true)
     console.log('[PASS] paired voice controls, session ownership, replay suppression and active mic')
     const tone1920 = Buffer.alloc(1920)
