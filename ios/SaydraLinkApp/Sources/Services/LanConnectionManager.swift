@@ -44,6 +44,20 @@ public final class LanConnectionManager: ObservableObject {
 
     @Published public private(set) var pairedHosts: [PairedHostCredential] = []
     @Published public private(set) var activeHost: PairedHostCredential?
+    @Published private(set) var studyInfo: [String:String] = [:]
+    private var studyRequest = ""
+    private var studySource = ""
+    private var studyTime = Date.distantPast
+    func queryStudy(_ source: String, peek: String, check: Bool) {
+        if studySource != source || Date().timeIntervalSince(studyTime) > 3 { studyInfo = [:] }
+        studySource = source
+        studyRequest = UUID().uuidString
+        let body = ["type":"study.query","source":source,"peek":peek,"check":check ? "1":"0","id":studyRequest]
+        if let data = try? JSONEncoder().encode(body), let text = String(data:data, encoding:.utf8) {
+            _ = sendControlText(text, expectedGeneration: currentConnectionGeneration)
+        }
+    }
+
     @Published public private(set) var phase: ConnectionPhase = .unpaired
     @Published public private(set) var helloState: ServerHelloState?
     @Published public private(set) var lastTextFeedback: TextDeliveryFeedback?
@@ -577,6 +591,11 @@ public final class LanConnectionManager: ObservableObject {
 
     private func processInboundText(_ rawText: String, target: PairedHostCredential, generation: UInt64) {
         guard generation == connectionGeneration else { return }
+        if phase.isConnected, let state = try? JSONDecoder().decode([String:String].self,from:Data(rawText.utf8)),
+           state["type"] == "study.state" {
+            if state["id"] == studyRequest { studyInfo = state; studyTime = Date() }
+            return
+        }
         if phase.isConnected, let ack = try? JSONDecoder().decode([String:String].self, from: Data(rawText.utf8)),
            ack["type"] == "voice.ack", let id = ack["id"], let error = ack["error"] {
             onVoiceAck?(id,error)
