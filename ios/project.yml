@@ -25,7 +25,7 @@ targets:
         PRODUCT_NAME: SaydraLink
         PRODUCT_BUNDLE_IDENTIFIER: com.saydralink.ipad
         MARKETING_VERSION: "0.7.0"
-        CURRENT_PROJECT_VERSION: "10"
+        CURRENT_PROJECT_VERSION: "11"
         SDKROOT: iphoneos
         SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
         SUPPORTS_MACCATALYST: NO

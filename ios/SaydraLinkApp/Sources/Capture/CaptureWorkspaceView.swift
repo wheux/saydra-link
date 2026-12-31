@@ -5,16 +5,36 @@ import UniformTypeIdentifiers
 
 /// 首要交付工作区：「拍题 → 框选/Pencil 标注 → 补充问题 → 预览并分享给 Orca / ChatGPT」。
 /// - 完全离线可用，不依赖电脑配对、登录或局域网权限；
-/// - 宽屏下采用左右双栏（左预览编辑 + 右提问面板），窄分屏自动切换为单列滚动且保留滚动位置与草稿。
+/// - 修复 A2（整框点击聚焦、文本聚焦自动关闭 Pencil 批注、离页释放 FirstResponder）；
+/// - 修复 A4（1.0x 不拦截外层滚动、切页/复位同步归零手势基线）、B06（缺页拦截与取消诚实反馈）、B13（OCR 请求绑定页/修订号/清空代际）、B17（重拍多页询问追加）。
 public struct CaptureWorkspaceView: View {
+    private enum CaptureFieldFocus: Hashable {
+        case templateBody
+        case supplementalQuestion
+        case ocrReference
+    }
+
+    private struct OCRBindingToken: Equatable {
+        let requestId: UUID
+        let draftEpoch: UInt64
+        let pageId: UUID
+        let editRevision: Int
+    }
+
     @ObservedObject var store: QuestionCaptureStore
     @ObservedObject var lanManager: LanConnectionManager
     @ObservedObject var micController: SystemMicController
-    @StateObject private var speechDictator = LocalSpeechDictator()
+    @StateObject private var speechDictator: LocalSpeechDictator
+    let isActiveTab: Bool
+
+    @FocusState private var focusedField: CaptureFieldFocus?
 
     @State private var showDocumentScanner = false
     @State private var showColorCamera = false
     @State private var replaceTargetPageId: UUID?
+    @State private var pendingExtraRetakeImages: [UIImage] = []
+    @State private var showExtraRetakePagesAlert = false
+
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var showFileImporter = false
     @State private var showClearConfirmation = false
@@ -25,20 +45,28 @@ public struct CaptureWorkspaceView: View {
     @State private var allowFingerInk = false
     @State private var zoomScale: CGFloat = 1.0
     @State private var panOffset: CGSize = .zero
+    @State private var viewportResetCounter: Int = 0
+
     @State private var isRunningVisionOCR = false
     @State private var isRunningPCOCR = false
+    @State private var latestOCRToken: OCRBindingToken?
     @State private var quickShareItems: [Any]?
+    @State private var isPreparingQuickShare = false
 
     private let pairingOCRService = PairingAndOCRService()
 
     public init(
         store: QuestionCaptureStore,
         lanManager: LanConnectionManager,
-        micController: SystemMicController
+        micController: SystemMicController,
+        audioArbiter: AudioCaptureArbiter? = nil,
+        isActiveTab: Bool = true
     ) {
         self.store = store
         self.lanManager = lanManager
         self.micController = micController
+        self._speechDictator = StateObject(wrappedValue: LocalSpeechDictator(arbiter: audioArbiter))
+        self.isActiveTab = isActiveTab
     }
 
     public var body: some View {
@@ -67,13 +95,26 @@ public struct CaptureWorkspaceView: View {
             }
         }
         .background(SaydraTheme.canvasBackground.ignoresSafeArea())
+        // A2：文本框获焦时自动关闭 PencilKit 批注，杜绝画布反抢键盘焦点
+        .onChange(of: focusedField) { _, newFocus in
+            if newFocus != nil && isEditingPencilInk {
+                isEditingPencilInk = false
+            }
+        }
+        // A2：离开拍题标签页时自动退出 PencilKit 与输入焦点，防止跨标签抢焦点
+        .onChange(of: isActiveTab) { _, active in
+            if !active {
+                isEditingPencilInk = false
+                focusedField = nil
+            }
+        }
         .sheet(isPresented: $showDocumentScanner) {
             DocumentCameraScannerSheet(
                 onScannedImages: { imgs in
                     let target = replaceTargetPageId
                     replaceTargetPageId = nil
                     showDocumentScanner = false
-                    store.appendImages(imgs, replacePageId: target)
+                    handleCapturedImages(imgs, replaceTargetId: target)
                 },
                 onCancel: {
                     replaceTargetPageId = nil
@@ -93,7 +134,7 @@ public struct CaptureWorkspaceView: View {
                     let target = replaceTargetPageId
                     replaceTargetPageId = nil
                     showColorCamera = false
-                    store.appendImages([img], replacePageId: target)
+                    handleCapturedImages([img], replaceTargetId: target)
                 },
                 onCancel: {
                     replaceTargetPageId = nil
@@ -119,12 +160,26 @@ public struct CaptureWorkspaceView: View {
                 selectedPhotoItems.removeAll()
             }
         }
+        .alert("重拍扫描到多张页面", isPresented: $showExtraRetakePagesAlert) {
+            Button("追加剩余 \(pendingExtraRetakeImages.count) 页到末尾") {
+                let extras = pendingExtraRetakeImages
+                pendingExtraRetakeImages.removeAll()
+                store.appendImages(extras)
+                store.statusBannerMessage = "已替换目标页，并追加了其余 \(extras.count) 页"
+            }
+            Button("仅保留已替换的当前页", role: .cancel) {
+                pendingExtraRetakeImages.removeAll()
+            }
+        } message: {
+            Text("已用第 1 张替换当前页。本次扫描还多出 \(pendingExtraRetakeImages.count) 张图片，是否将其追加到题目草稿末尾？")
+        }
         .confirmationDialog(
             "确定要清空当前拍题图片与未发送的问题草稿吗？",
             isPresented: $showClearConfirmation,
             titleVisibility: .visible
         ) {
             Button("清空全部草稿", role: .destructive) {
+                latestOCRToken = nil
                 store.clearAllDraftAfterConfirmation()
                 resetViewport()
             }
@@ -190,6 +245,8 @@ public struct CaptureWorkspaceView: View {
             InteractiveQuestionCanvas(
                 page: page,
                 baseImage: canvasImage,
+                isWorkspaceActive: isActiveTab,
+                viewportResetCounter: viewportResetCounter,
                 isEditingInk: $isEditingPencilInk,
                 allowFingerInk: $allowFingerInk,
                 zoomScale: $zoomScale,
@@ -325,6 +382,7 @@ public struct CaptureWorkspaceView: View {
                     .tint(page.cropRect != nil ? SaydraTheme.primaryAccent : .secondary)
 
                     Button {
+                        focusedField = nil
                         isEditingPencilInk.toggle()
                     } label: {
                         Label(isEditingPencilInk ? "完成批注" : "Pencil 圈注", systemImage: "pencil.tip.crop.circle")
@@ -375,7 +433,7 @@ public struct CaptureWorkspaceView: View {
                         totalCount: store.pages.count,
                         page: page,
                         isActive: store.activePage?.id == page.id,
-                        thumbnail: store.renderFinalCompositeImage(for: page),
+                        thumbnail: store.renderThumbnailImage(for: page),
                         onSelect: {
                             store.activePageId = page.id
                             resetViewport()
@@ -524,6 +582,7 @@ public struct CaptureWorkspaceView: View {
             if isEditingTemplateBody {
                 TextEditor(text: $store.editableTemplateBody)
                     .font(.footnote)
+                    .focused($focusedField, equals: .templateBody)
                     .frame(minHeight: 78, maxHeight: 110)
                     .padding(6)
                     .background(SaydraTheme.canvasBackground, in: RoundedRectangle(cornerRadius: 10))
@@ -556,17 +615,31 @@ public struct CaptureWorkspaceView: View {
             Text("补充问题（支持键盘听写或分段口述）")
                 .font(.subheadline.weight(.medium))
 
-            TextField(
-                "例如：第二问，为什么受力分析不能漏掉静摩擦力？",
-                text: $store.supplementalQuestion,
-                axis: .vertical
-            )
-            .lineLimit(4...8)
-            .textFieldStyle(.plain)
+            // A2：整框可点获焦容器，点击框内任何区域均自动退出 Pencil 批注并唤起键盘
+            ZStack(alignment: .topLeading) {
+                TextField(
+                    "例如：第二问，为什么受力分析不能漏掉静摩擦力？",
+                    text: $store.supplementalQuestion,
+                    axis: .vertical
+                )
+                .lineLimit(4...8)
+                .textFieldStyle(.plain)
+                .focused($focusedField, equals: .supplementalQuestion)
+                .frame(maxWidth: .infinity, minHeight: 82, alignment: .topLeading)
+            }
             .padding(10)
             .background(SaydraTheme.canvasBackground, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(focusedField == .supplementalQuestion ? SaydraTheme.primaryAccent : Color.clear, lineWidth: 1.5)
+            )
+            .contentShape(Rectangle())
+            .onTapGesture {
+                isEditingPencilInk = false
+                focusedField = .supplementalQuestion
+            }
 
-            if speechDictator.isListening && !speechDictator.liveTranscript.isEmpty {
+            if (speechDictator.isListening || speechDictator.isFinalizingTail) && !speechDictator.liveTranscript.isEmpty {
                 Text("实时口述：\(speechDictator.liveTranscript)")
                     .font(.caption)
                     .foregroundStyle(SaydraTheme.primaryAccent)
@@ -574,6 +647,7 @@ public struct CaptureWorkspaceView: View {
 
             HStack(spacing: 8) {
                 Button {
+                    isEditingPencilInk = false
                     Task {
                         await speechDictator.toggleSegmentDictation(
                             isSystemMicOccupying: micController.isOccupyingMicrophone
@@ -583,7 +657,9 @@ public struct CaptureWorkspaceView: View {
                     }
                 } label: {
                     Label(
-                        speechDictator.isListening ? "完成本段" : "追加口述",
+                        speechDictator.isListening
+                            ? "完成本段"
+                            : (speechDictator.isFinalizingTail ? "收尾中…" : "追加口述"),
                         systemImage: speechDictator.isListening ? "stop.circle.fill" : "mic.badge.plus"
                     )
                 }
@@ -637,6 +713,7 @@ public struct CaptureWorkspaceView: View {
                     if !store.optionalOCRReference.isEmpty {
                         TextEditor(text: $store.optionalOCRReference)
                             .font(.caption)
+                            .focused($focusedField, equals: .ocrReference)
                             .frame(minHeight: 72, maxHeight: 120)
                             .padding(6)
                             .background(SaydraTheme.canvasBackground, in: RoundedRectangle(cornerRadius: 8))
@@ -654,6 +731,8 @@ public struct CaptureWorkspaceView: View {
     private var primaryActionButtons: some View {
         VStack(spacing: 10) {
             Button {
+                isEditingPencilInk = false
+                focusedField = nil
                 showSharePreviewModal = true
             } label: {
                 Label("预览并分享（Orca / ChatGPT）", systemImage: "square.and.arrow.up")
@@ -665,26 +744,32 @@ public struct CaptureWorkspaceView: View {
 
             HStack(spacing: 10) {
                 Button {
-                    UIPasteboard.general.string = store.composedShareQuestionText
+                    UIPasteboard.general.string = store.effectiveSharePreviewText
                     store.statusBannerMessage = "已复制完整问题文本，可粘贴至任意对话窗口"
                 } label: {
                     Label("复制问题", systemImage: "doc.on.doc")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
-                .disabled(store.composedShareQuestionText.isEmpty)
+                .disabled(store.effectiveSharePreviewText.isEmpty)
 
                 if !store.selectedPagesForShare.isEmpty {
                     Button {
-                        copyQuestionAndQuickShareImagesOnly()
+                        Task { await copyQuestionAndQuickShareImagesOnly() }
                     } label: {
-                        Label("复制问题＋只传图", systemImage: "photo.on.rectangle.angled")
-                            .frame(maxWidth: .infinity)
+                        Label(
+                            isPreparingQuickShare ? "正在打包图片…" : "复制问题＋只传图",
+                            systemImage: "photo.on.rectangle.angled"
+                        )
+                        .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
+                    .disabled(isPreparingQuickShare)
                     .background(
-                        AnchoredShareTriggerView(pendingItemsToShare: $quickShareItems) { _ in
-                            store.statusBannerMessage = "问题已在剪贴板，请在目标 App 打开后粘贴并确认发送"
+                        AnchoredShareTriggerView(pendingItemsToShare: $quickShareItems) { completed in
+                            store.statusBannerMessage = completed
+                                ? "问题已在剪贴板且图片已移交系统分享，请在目标 App 打开后粘贴并确认发送"
+                                : "已取消图片分享（问题文本已保留在剪贴板，原稿完整保留）"
                         }
                     )
                 }
@@ -697,6 +782,16 @@ public struct CaptureWorkspaceView: View {
     private func resetViewport() {
         zoomScale = 1.0
         panOffset = .zero
+        viewportResetCounter &+= 1
+    }
+
+    private func handleCapturedImages(_ images: [UIImage], replaceTargetId: UUID?) {
+        let remaining = store.appendImages(images, replacePageId: replaceTargetId)
+        if replaceTargetId != nil && !remaining.isEmpty {
+            // B17：重拍返回多页时不再静默丢弃剩余页面，明确询问用户是否追加
+            pendingExtraRetakeImages = remaining
+            showExtraRetakePagesAlert = true
+        }
     }
 
     private func pasteImagesFromClipboard() {
@@ -739,10 +834,36 @@ public struct CaptureWorkspaceView: View {
         }
     }
 
+    private func isOCRTokenStillValid(_ token: OCRBindingToken) -> Bool {
+        guard latestOCRToken == token,
+              store.draftEpoch == token.draftEpoch,
+              let currentPage = store.activePage,
+              currentPage.id == token.pageId,
+              currentPage.editRevision == token.editRevision else {
+            return false
+        }
+        return true
+    }
+
     private func runLocalVisionOCR() async {
+        guard let page = store.activePage else { return }
+        let token = OCRBindingToken(
+            requestId: UUID(),
+            draftEpoch: store.draftEpoch,
+            pageId: page.id,
+            editRevision: page.editRevision
+        )
+        latestOCRToken = token
         isRunningVisionOCR = true
-        defer { isRunningVisionOCR = false }
-        let extracted = await store.recognizeActivePageTextWithVision()
+        defer {
+            if latestOCRToken == token {
+                isRunningVisionOCR = false
+            }
+        }
+
+        let extracted = await store.recognizePageTextWithVision(for: page)
+        // B13：切页、修改、重拍或清空草稿后到达的旧 OCR 结果必须丢弃，杜绝串页污染
+        guard isOCRTokenStillValid(token) else { return }
         if extracted.isEmpty {
             store.statusBannerMessage = "未识别出清晰文字，可直接随原图分享公式与手写"
         } else {
@@ -757,23 +878,45 @@ public struct CaptureWorkspaceView: View {
               let img = store.renderFinalCompositeImage(for: page) else {
             return
         }
+        let token = OCRBindingToken(
+            requestId: UUID(),
+            draftEpoch: store.draftEpoch,
+            pageId: page.id,
+            editRevision: page.editRevision
+        )
+        latestOCRToken = token
         isRunningPCOCR = true
-        defer { isRunningPCOCR = false }
+        defer {
+            if latestOCRToken == token {
+                isRunningPCOCR = false
+            }
+        }
+
         do {
             let markdown = try await pairingOCRService.recognizeFormulaOnPC(host: host, image: img)
+            guard isOCRTokenStillValid(token) else { return }
             store.optionalOCRReference = markdown
             store.statusBannerMessage = "电脑端公式识别完成（仅本机预览，原图已保留）"
         } catch {
+            guard isOCRTokenStillValid(token) else { return }
             store.statusBannerMessage = "电脑识别未成功（已完整保留原图）：\(error.localizedDescription)"
         }
     }
 
-    private func copyQuestionAndQuickShareImagesOnly() {
-        UIPasteboard.general.string = store.composedShareQuestionText
+    private func copyQuestionAndQuickShareImagesOnly() async {
+        isPreparingQuickShare = true
+        defer { isPreparingQuickShare = false }
+        UIPasteboard.general.string = store.effectiveSharePreviewText
         do {
-            let urls = try store.exportSanitizedSelectedImageURLs()
-            if !urls.isEmpty {
-                quickShareItems = urls
+            let report = try await store.exportSanitizedSelectedImageReportAsync()
+            // B06：如有任意勾选页导出失败，阻断默认分享并明确告知失败页码
+            guard report.isComplete else {
+                let failedText = report.failedPageIndices.map { "第 \($0) 页" }.joined(separator: "、")
+                store.statusBannerMessage = "导出未完整（\(failedText) 失败），已阻止缺页分享，请重试或检查原图"
+                return
+            }
+            if !report.urls.isEmpty {
+                quickShareItems = report.urls
             }
         } catch {
             store.statusBannerMessage = "准备导出图片失败：\(error.localizedDescription)"
@@ -781,11 +924,13 @@ public struct CaptureWorkspaceView: View {
     }
 }
 
-// MARK: - 互动预览画布（缩放平移 + 单题框选遮罩 + Apple Pencil 批注）
+// MARK: - 互动预览画布（A4：仅放大时启用拖拽平移，切页/复位同步归零 lastZoom 与 lastPan）
 
 private struct InteractiveQuestionCanvas: View {
     let page: QuestionPageItem
     let baseImage: UIImage
+    let isWorkspaceActive: Bool
+    let viewportResetCounter: Int
     @Binding var isEditingInk: Bool
     @Binding var allowFingerInk: Bool
     @Binding var zoomScale: CGFloat
@@ -795,6 +940,10 @@ private struct InteractiveQuestionCanvas: View {
 
     @State private var lastZoom: CGFloat = 1.0
     @State private var lastPan: CGSize = .zero
+
+    private var shouldEnablePanGesture: Bool {
+        !isEditingInk && page.cropRect == nil && zoomScale > 1.02
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -812,6 +961,7 @@ private struct InteractiveQuestionCanvas: View {
                         drawingData: page.pencilDrawingData,
                         allowFingerDrawing: allowFingerInk,
                         isEditingInk: isEditingInk,
+                        isWorkspaceActive: isWorkspaceActive,
                         onDrawingChanged: onUpdateInk
                     )
                     .frame(width: fittedRect.width, height: fittedRect.height)
@@ -839,24 +989,38 @@ private struct InteractiveQuestionCanvas: View {
                     .onEnded { _ in
                         lastZoom = zoomScale
                         if zoomScale <= 1.01 {
+                            zoomScale = 1.0
+                            lastZoom = 1.0
                             panOffset = .zero
                             lastPan = .zero
                         }
                     }
             )
+            // A4：1.0x 默认缩放不挂接平移 DragGesture，彻底消除窄分屏纵向滚动被画布吞掉的问题
             .simultaneousGesture(
                 DragGesture()
                     .onChanged { val in
-                        guard !isEditingInk, page.cropRect == nil, zoomScale > 1.02 else { return }
+                        guard shouldEnablePanGesture else { return }
                         panOffset = CGSize(
                             width: lastPan.width + val.translation.width,
                             height: lastPan.height + val.translation.height
                         )
                     }
                     .onEnded { _ in
+                        guard shouldEnablePanGesture else { return }
                         lastPan = panOffset
-                    }
+                    },
+                including: shouldEnablePanGesture ? .all : .subviews
             )
+            // A4：换页或外部复位时同步归零 lastZoom / lastPan，防止下次缩放或拖拽瞬间跳变
+            .onChange(of: page.id) { _, _ in
+                lastZoom = 1.0
+                lastPan = .zero
+            }
+            .onChange(of: viewportResetCounter) { _, _ in
+                lastZoom = 1.0
+                lastPan = .zero
+            }
         }
     }
 
@@ -914,7 +1078,6 @@ private struct CropBoxInteractiveOverlay: View {
                         .onEnded { _ in dragStartCrop = nil }
                 )
 
-            // 左上与右下拖拽手柄
             cornerHandle
                 .position(x: boxRect.minX, y: boxRect.minY)
                 .gesture(
@@ -1045,17 +1208,24 @@ private struct ThumbnailPageCell: View {
     }
 }
 
-// MARK: - 分享前最终确认与多路兼容投递弹窗（Orca / ChatGPT / 复制＋传图 / 存文件 / 分屏拖拽）
+// MARK: - 分享前最终确认与多路兼容投递弹窗（B06 完整性校验 + 诚实取消反馈、B15 编辑持久化、B16 异步导出）
 
 private struct SharePreviewModalView: View {
     @ObservedObject var store: QuestionCaptureStore
     @Environment(\.dismiss) private var dismiss
 
     @State private var editableFinalText: String = ""
-    @State private var exportedCleanURLs: [URL] = []
+    @State private var exportReport = SanitizedExportReport(urls: [], failedPageIndices: [], requestedCount: 0)
+    @State private var isExportingImages = false
+    @State private var exportErrorMessage: String?
     @State private var pendingSharePayload: [Any]?
     @State private var showFileExportPicker = false
     @State private var feedbackNotice: String?
+
+    private var canShareSelectedImagesSafely: Bool {
+        if store.selectedPagesForShare.isEmpty { return true }
+        return !isExportingImages && exportErrorMessage == nil && exportReport.isComplete
+    }
 
     var body: some View {
         NavigationStack {
@@ -1081,19 +1251,25 @@ private struct SharePreviewModalView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("返回编辑") { dismiss() }
+                    Button("返回编辑") {
+                        persistEditedText()
+                        dismiss()
+                    }
                 }
             }
-            .onAppear {
-                editableFinalText = store.composedShareQuestionText
-                exportedCleanURLs = (try? store.exportSanitizedSelectedImageURLs()) ?? []
+            .task {
+                editableFinalText = store.effectiveSharePreviewText
+                await runAsyncSanitizedExport()
+            }
+            .onChange(of: editableFinalText) { _, newValue in
+                persistEditedText(value: newValue)
             }
             .sheet(isPresented: $showFileExportPicker) {
-                FileExportDocumentPickerSheet(urls: exportedCleanURLs) { ok in
+                FileExportDocumentPickerSheet(urls: exportReport.urls) { ok in
                     showFileExportPicker = false
-                    if ok {
-                        feedbackNotice = "已导出无 GPS 元数据的图片到「文件」App（当前草稿仍保留）"
-                    }
+                    feedbackNotice = ok
+                        ? "已导出无 GPS 元数据的图片到「文件」App（当前草稿仍保留）"
+                        : "已取消导出到「文件」App（当前草稿仍保留）"
                 }
             }
         }
@@ -1102,9 +1278,33 @@ private struct SharePreviewModalView: View {
     private var summaryImagesSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("将分享的图片 · 共 \(exportedCleanURLs.count) 页（已去除 GPS 与拍摄元数据）")
-                    .font(.subheadline.weight(.semibold))
+                if isExportingImages {
+                    ProgressView().controlSize(.small)
+                    Text("正在生成无 GPS / EXIF 元数据的干净图片…")
+                        .font(.subheadline.weight(.semibold))
+                } else {
+                    Text("将分享的图片 · 共 \(exportReport.urls.count)/\(store.selectedPagesForShare.count) 页（已去除 GPS 与拍摄元数据）")
+                        .font(.subheadline.weight(.semibold))
+                }
                 Spacer()
+                if !store.selectedPagesForShare.isEmpty && !isExportingImages && (!exportReport.isComplete || exportErrorMessage != nil) {
+                    Button("重新导出") {
+                        Task { await runAsyncSanitizedExport() }
+                    }
+                    .font(.caption)
+                    .buttonStyle(.bordered)
+                }
+            }
+
+            if let exportErrorMessage {
+                Label("导出失败：\(exportErrorMessage)", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            } else if !isExportingImages && !exportReport.failedPageIndices.isEmpty {
+                let failedLabels = exportReport.failedPageIndices.map { "第 \($0) 页" }.joined(separator: "、")
+                Label("以下页面导出失败（\(failedLabels)），已阻止默认整组分享以防漏页，请点击「重新导出」或返回检查原图。", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
             }
 
             if store.selectedPagesForShare.isEmpty {
@@ -1116,13 +1316,15 @@ private struct SharePreviewModalView: View {
                     HStack(spacing: 12) {
                         ForEach(Array(store.selectedPagesForShare.enumerated()), id: \.element.id) { idx, page in
                             VStack(spacing: 4) {
-                                if let img = store.renderFinalCompositeImage(for: page) {
+                                if let img = store.renderThumbnailImage(for: page) {
                                     Image(uiImage: img)
                                         .resizable()
                                         .scaledToFit()
                                         .frame(height: 130)
                                         .clipShape(RoundedRectangle(cornerRadius: 8))
-                                        .onDrag { NSItemProvider(object: img) }
+                                        .onDrag {
+                                            NSItemProvider(object: store.renderFinalCompositeImage(for: page) ?? img)
+                                        }
                                 }
                                 Text("第 \(idx + 1) 张\(page.cropRect != nil ? " · 已框选" : "")")
                                     .font(.caption2)
@@ -1142,8 +1344,18 @@ private struct SharePreviewModalView: View {
 
     private var finalQuestionEditorSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("最终问题文本（可直接微调）")
-                .font(.subheadline.weight(.semibold))
+            HStack {
+                Text("最终问题文本（微调后自动保存，重开不丢失）")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                if store.customSharePreviewText != nil {
+                    Button("还原自动组合") {
+                        store.customSharePreviewText = nil
+                        editableFinalText = store.composedShareQuestionText
+                    }
+                    .font(.caption)
+                }
+            }
 
             TextEditor(text: $editableFinalText)
                 .font(.body)
@@ -1156,7 +1368,7 @@ private struct SharePreviewModalView: View {
     private var deliveryButtonsSection: some View {
         VStack(spacing: 10) {
             Button {
-                var items: [Any] = exportedCleanURLs
+                var items: [Any] = exportReport.urls
                 let text = editableFinalText.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !text.isEmpty {
                     items.append(text)
@@ -1167,23 +1379,28 @@ private struct SharePreviewModalView: View {
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(SaydraPrimaryButtonStyle())
+            .disabled(!canShareSelectedImagesSafely || (exportReport.urls.isEmpty && editableFinalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
             .background(
-                AnchoredShareTriggerView(pendingItemsToShare: $pendingSharePayload) { _ in
-                    feedbackNotice = "已移交系统分享面板。目标 App 打开后请确认内容并点击发送（本页草稿已保留以防未成功接收）。"
+                AnchoredShareTriggerView(pendingItemsToShare: $pendingSharePayload) { completed in
+                    // B06：严格区分分享完成与用户取消，绝不误报已移交/送达
+                    feedbackNotice = completed
+                        ? "已完成系统分享移交。目标 App 打开后请确认内容并点击发送（本页草稿仍保留以防未成功接收）。"
+                        : "已取消分享，原图与问题草稿均完整保留。"
                 }
             )
 
             HStack(spacing: 10) {
-                if !exportedCleanURLs.isEmpty {
+                if !store.selectedPagesForShare.isEmpty {
                     Button {
                         UIPasteboard.general.string = editableFinalText
-                        pendingSharePayload = exportedCleanURLs
+                        pendingSharePayload = exportReport.urls
                         feedbackNotice = "问题已复制到剪贴板，正在打开纯图片分享（适用于不接受图文混合分享的目标应用）"
                     } label: {
                         Label("复制问题＋只分享图片", systemImage: "photo.badge.arrow.down")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
+                    .disabled(!canShareSelectedImagesSafely || exportReport.urls.isEmpty)
                 }
 
                 Button {
@@ -1196,7 +1413,7 @@ private struct SharePreviewModalView: View {
                 .buttonStyle(.bordered)
             }
 
-            if !exportedCleanURLs.isEmpty {
+            if !store.selectedPagesForShare.isEmpty {
                 Button {
                     showFileExportPicker = true
                 } label: {
@@ -1204,7 +1421,29 @@ private struct SharePreviewModalView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
+                .disabled(!canShareSelectedImagesSafely || exportReport.urls.isEmpty)
             }
+        }
+    }
+
+    private func persistEditedText(value: String? = nil) {
+        let current = value ?? editableFinalText
+        if current == store.composedShareQuestionText {
+            store.customSharePreviewText = nil
+        } else {
+            store.customSharePreviewText = current
+        }
+    }
+
+    private func runAsyncSanitizedExport() async {
+        isExportingImages = true
+        exportErrorMessage = nil
+        defer { isExportingImages = false }
+        do {
+            exportReport = try await store.exportSanitizedSelectedImageReportAsync()
+        } catch {
+            exportReport = SanitizedExportReport(urls: [], failedPageIndices: [], requestedCount: store.selectedPagesForShare.count)
+            exportErrorMessage = error.localizedDescription
         }
     }
 }

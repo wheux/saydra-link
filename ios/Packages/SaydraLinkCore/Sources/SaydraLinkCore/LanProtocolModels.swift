@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreFoundation)
+import CoreFoundation
+#endif
 
 // MARK: - 已配对电脑凭据与能力状态
 
@@ -75,6 +78,21 @@ public struct PairResponsePayload: Codable, Equatable, Sendable {
     public let certFingerprint: String?
 }
 
+/// 服务端 `hello` 严格解码错误（禁止用本地缓存伪造缺失或非法身份字段）。
+public enum ServerHelloDecodeError: LocalizedError, Equatable, Sendable {
+    case missingOrEmptyServerId
+    case missingOrInvalidProtocolVersion
+
+    public var errorDescription: String? {
+        switch self {
+        case .missingOrEmptyServerId:
+            return "电脑端 hello 缺少有效的 serverId，已拒绝建立会话"
+        case .missingOrInvalidProtocolVersion:
+            return "电脑端 hello 缺少合法的整数 protocolVersion，已拒绝建立会话"
+        }
+    }
+}
+
 /// WebSocket 首包 `hello` 所宣告的电脑端实时能力（未知字段自动忽略）。
 public struct ServerHelloState: Codable, Equatable, Sendable {
     public var serverId: String
@@ -143,6 +161,55 @@ public struct ServerHelloState: Codable, Equatable, Sendable {
             refineReady: (jsonDict["refineReady"] as? Bool) ?? false,
             refineModelLabel: (jsonDict["refineModelLabel"] as? String) ?? ""
         )
+    }
+
+    /// 严格解码 `hello`：必须显式包含非空 `serverId` 与合法整数 `protocolVersion`（排除 Bool / 浮点 / 缺失）。
+    public static func decodeStrict(
+        from jsonDict: [String: Any],
+        fallbackPCName: String? = nil
+    ) -> Result<ServerHelloState, ServerHelloDecodeError> {
+        guard let rawServerId = jsonDict["serverId"] as? String else {
+            return .failure(.missingOrEmptyServerId)
+        }
+        let serverId = rawServerId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !serverId.isEmpty else {
+            return .failure(.missingOrEmptyServerId)
+        }
+
+        guard let versionNumber = jsonDict["protocolVersion"] as? NSNumber,
+              CFGetTypeID(versionNumber) != CFBooleanGetTypeID() else {
+            return .failure(.missingOrInvalidProtocolVersion)
+        }
+        let doubleVal = versionNumber.doubleValue
+        let intVal = versionNumber.intValue
+        guard doubleVal.isFinite, doubleVal == Double(intVal) else {
+            return .failure(.missingOrInvalidProtocolVersion)
+        }
+
+        let rates = (jsonDict["supportedSampleRates"] as? [Any])?.compactMap { num -> Int? in
+            guard let n = num as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+            return n.intValue
+        } ?? [16000, 24000, 48000]
+        let encodings = (jsonDict["supportedEncodings"] as? [Any])?.compactMap { $0 as? String } ?? ["pcm_s16le"]
+        let rawName = (jsonDict["pcName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pcName = (rawName?.isEmpty == false ? rawName! : nil) ?? fallbackPCName ?? "Windows 电脑"
+
+        return .success(ServerHelloState(
+            serverId: serverId,
+            pcName: pcName,
+            protocolVersion: intVal,
+            multiDeviceSupported: (jsonDict["multiDeviceSupported"] as? Bool) ?? false,
+            virtualMicReady: (jsonDict["virtualMicReady"] as? Bool) ?? false,
+            virtualMicSinkLabel: (jsonDict["virtualMicSinkLabel"] as? String) ?? "",
+            virtualMicInputLabel: (jsonDict["virtualMicInputLabel"] as? String) ?? "",
+            micSelected: (jsonDict["micSelected"] as? Bool) ?? false,
+            supportedSampleRates: rates,
+            supportedEncodings: encodings,
+            ocrSupported: (jsonDict["ocrSupported"] as? Bool) ?? false,
+            ocrReady: (jsonDict["ocrReady"] as? Bool) ?? false,
+            refineReady: (jsonDict["refineReady"] as? Bool) ?? false,
+            refineModelLabel: (jsonDict["refineModelLabel"] as? String) ?? ""
+        ))
     }
 }
 
@@ -238,6 +305,7 @@ public enum OutboundControlMessage {
 
 public enum InboundServerEvent: Equatable, Sendable {
     case hello(ServerHelloState)
+    case helloInvalid(ServerHelloDecodeError)
     case audioAck(sessionId: String, purpose: String, status: String, sampleRate: Int, encoding: String)
     case audioRejected(sessionId: String, reason: String)
     case audioResult(sessionId: String, purpose: String, status: String, reason: String?, text: String?)
@@ -246,7 +314,11 @@ public enum InboundServerEvent: Equatable, Sendable {
     case pong
     case ignored(type: String)
 
-    public static func parse(rawText: String, fallbackHost: PairedHostCredential? = nil) -> InboundServerEvent? {
+    public static func parse(
+        rawText: String,
+        fallbackHost: PairedHostCredential? = nil,
+        strictHello: Bool = false
+    ) -> InboundServerEvent? {
         guard let data = rawText.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = obj["type"] as? String else {
@@ -255,6 +327,14 @@ public enum InboundServerEvent: Equatable, Sendable {
 
         switch type {
         case "hello":
+            if strictHello {
+                switch ServerHelloState.decodeStrict(from: obj, fallbackPCName: fallbackHost?.pcName) {
+                case .success(let state):
+                    return .hello(state)
+                case .failure(let err):
+                    return .helloInvalid(err)
+                }
+            }
             return .hello(ServerHelloState.decode(from: obj, fallbackHost: fallbackHost))
         case "audio.ack":
             return .audioAck(
@@ -303,13 +383,13 @@ public enum InboundServerEvent: Equatable, Sendable {
 public struct AudioSessionGuard: Equatable, Sendable {
     public enum Phase: Equatable, Sendable {
         case idle
-        case awaitingAck(sessionId: String)
+        case awaitingAck(sessionId: String, initialMuted: Bool)
         case streaming(sessionId: String, muted: Bool, sentFrames: Int)
     }
 
     public enum TransitionAction: Equatable, Sendable {
         case none
-        case startStreaming(sessionId: String)
+        case startStreaming(sessionId: String, initialMuted: Bool)
         case stopCaptureDueToRejection(sessionId: String, reason: String)
         case stopCaptureDueToPrimaryChanged(sessionId: String)
         case stopCaptureDueToServerEnded(sessionId: String, status: String, reason: String?)
@@ -323,7 +403,7 @@ public struct AudioSessionGuard: Equatable, Sendable {
         switch phase {
         case .idle:
             return nil
-        case .awaitingAck(let sid), .streaming(let sid, _, _):
+        case .awaitingAck(let sid, _), .streaming(let sid, _, _):
             return sid
         }
     }
@@ -333,18 +413,27 @@ public struct AudioSessionGuard: Equatable, Sendable {
     }
 
     public var isMuted: Bool {
-        if case .streaming(_, let muted, _) = phase {
+        switch phase {
+        case .idle:
+            return false
+        case .awaitingAck(_, let initialMuted):
+            return initialMuted
+        case .streaming(_, let muted, _):
             return muted
         }
-        return false
     }
 
-    public mutating func beginSession(sessionId: String) {
-        phase = .awaitingAck(sessionId: sessionId.lowercased())
+    public mutating func beginSession(sessionId: String, initialMuted: Bool = false) {
+        phase = .awaitingAck(sessionId: sessionId.lowercased(), initialMuted: initialMuted)
     }
 
     public mutating func setMuted(_ muted: Bool) {
-        if case .streaming(let sid, _, let frames) = phase {
+        switch phase {
+        case .idle:
+            break
+        case .awaitingAck(let sid, _):
+            phase = .awaitingAck(sessionId: sid, initialMuted: muted)
+        case .streaming(let sid, _, let frames):
             phase = .streaming(sessionId: sid, muted: muted, sentFrames: frames)
         }
     }
@@ -355,17 +444,17 @@ public struct AudioSessionGuard: Equatable, Sendable {
         }
     }
 
-    /// 本地主动停止或异常中断：立即重置为 idle 并返回刚结束的会话快照。
-    public mutating func terminateLocally() -> (sessionId: String, sentFrames: Int, wasStreaming: Bool)? {
+    /// 本地主动停止或异常中断：立即重置为 idle 并返回刚结束的会话快照（含当时静音态）。
+    public mutating func terminateLocally() -> (sessionId: String, sentFrames: Int, wasStreaming: Bool, wasMuted: Bool)? {
         switch phase {
         case .idle:
             return nil
-        case .awaitingAck(let sid):
+        case .awaitingAck(let sid, let initialMuted):
             phase = .idle
-            return (sid, 0, false)
-        case .streaming(let sid, _, let frames):
+            return (sid, 0, false, initialMuted)
+        case .streaming(let sid, let muted, let frames):
             phase = .idle
-            return (sid, frames, true)
+            return (sid, frames, true, muted)
         }
     }
 
@@ -377,11 +466,11 @@ public struct AudioSessionGuard: Equatable, Sendable {
 
         switch event {
         case .audioAck(let sid, _, let status, _, _):
-            guard sid == currentSid, case .awaitingAck = phase, status == "recording" else {
+            guard sid == currentSid, case .awaitingAck(_, let initialMuted) = phase, status == "recording" else {
                 return .none
             }
-            phase = .streaming(sessionId: currentSid, muted: false, sentFrames: 0)
-            return .startStreaming(sessionId: currentSid)
+            phase = .streaming(sessionId: currentSid, muted: initialMuted, sentFrames: 0)
+            return .startStreaming(sessionId: currentSid, initialMuted: initialMuted)
 
         case .audioRejected(let sid, let reason):
             guard sid == currentSid else { return .none }

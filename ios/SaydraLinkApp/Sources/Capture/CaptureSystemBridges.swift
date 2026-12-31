@@ -1,7 +1,9 @@
 import AVFoundation
+import CoreImage
 import PencilKit
 import SwiftUI
 import UIKit
+import Vision
 import VisionKit
 
 // MARK: - 1. VisionKit 多页文档扫描相机（自动裁边、透视矫正、阴影处理、手动改框）
@@ -118,35 +120,94 @@ public struct ColorCameraPickerSheet: UIViewControllerRepresentable {
     }
 }
 
-// MARK: - 3. iPad 原生二维码扫描器（不依赖 iPhone，支持横屏/竖屏/分屏自动旋转对齐）
+// MARK: - 3. 离线图片二维码解码器（支持相册选图 / 截图配对兜底，A3）
+
+public enum QRCodeImageDecoder {
+    /// 仅在本地离线解码图片中的二维码文本（优先 Vision，回退 CoreImage `CIDetectorTypeQRCode`）。
+    public static func decodeQRString(from image: UIImage) -> String? {
+        if let cgImage = image.cgImage {
+            let request = VNDetectBarcodesRequest()
+            request.symbologies = [.qr]
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            if (try? handler.perform([request])) != nil,
+               let payload = request.results?
+                   .compactMap({ $0.payloadStringValue })
+                   .first(where: { !$0.isEmpty }) {
+                return payload
+            }
+        }
+
+        let ciImage: CIImage? = image.ciImage ?? image.cgImage.map { CIImage(cgImage: $0) }
+        guard let ciImage,
+              let detector = CIDetector(
+                  ofType: CIDetectorTypeQRCode,
+                  context: nil,
+                  options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]
+              ) else {
+            return nil
+        }
+        let features = detector.features(in: ciImage)
+        for case let qr as CIQRCodeFeature in features {
+            if let msg = qr.messageString, !msg.isEmpty {
+                return msg
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - 4. iPad 原生二维码扫描器（A3：优先 DataScannerViewController，自动回退加固版 AVCaptureSession）
 
 public struct IPadQRScannerSheet: UIViewControllerRepresentable {
     public let onCodeScanned: (String) -> Void
     public let onFailure: (String) -> Void
+    public let onDiagnosticStage: ((String, String) -> Void)?
 
-    public func makeUIViewController(context: Context) -> QRScannerViewController {
-        let vc = QRScannerViewController()
+    public init(
+        onCodeScanned: @escaping (String) -> Void,
+        onFailure: @escaping (String) -> Void,
+        onDiagnosticStage: ((String, String) -> Void)? = nil
+    ) {
+        self.onCodeScanned = onCodeScanned
+        self.onFailure = onFailure
+        self.onDiagnosticStage = onDiagnosticStage
+    }
+
+    public func makeUIViewController(context: Context) -> QRScannerHostViewController {
+        let vc = QRScannerHostViewController()
         vc.onCodeScanned = onCodeScanned
         vc.onFailure = onFailure
+        vc.onDiagnosticStage = onDiagnosticStage
         return vc
     }
 
-    public func updateUIViewController(_ uiViewController: QRScannerViewController, context: Context) {}
+    public func updateUIViewController(_ uiViewController: QRScannerHostViewController, context: Context) {}
 
-    public final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+    /// 宿主控制器：
+    /// 1. 检查相机权限并记录脱敏阶段码 `qr_cam_auth`；
+    /// 2. 优先尝试 `DataScannerViewController`（iPadOS 17+ 原生多任务/横竖屏高鲁棒识别）；
+    /// 3. 不支持或启动失败时自动回退至支持 `isMultitaskingCameraAccessEnabled` 与中断恢复的 `AVCaptureSession`。
+    public final class QRScannerHostViewController: UIViewController,
+                                                    DataScannerViewControllerDelegate,
+                                                    AVCaptureMetadataOutputObjectsDelegate {
         var onCodeScanned: ((String) -> Void)?
         var onFailure: ((String) -> Void)?
+        var onDiagnosticStage: ((String, String) -> Void)?
 
-        private let session = AVCaptureSession()
+        private var dataScannerVC: DataScannerViewController?
+        private var captureSession: AVCaptureSession?
         private var previewLayer: AVCaptureVideoPreviewLayer?
         private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
         private var rotationObservation: NSKeyValueObservation?
+        private var sessionObservers: [NSObjectProtocol] = []
+        private var statusOverlayLabel: UILabel?
         private var hasDelivered = false
 
         public override func viewDidLoad() {
             super.viewDidLoad()
             view.backgroundColor = .black
-            configureSessionAfterPermission()
+            setupStatusOverlay()
+            configureAfterCameraPermission()
         }
 
         public override func viewDidLayoutSubviews() {
@@ -157,64 +218,160 @@ public struct IPadQRScannerSheet: UIViewControllerRepresentable {
 
         public override func viewWillDisappear(_ animated: Bool) {
             super.viewWillDisappear(animated)
-            rotationObservation?.invalidate()
-            rotationObservation = nil
-            if session.isRunning {
-                DispatchQueue.global(qos: .userInitiated).async { [session] in
-                    session.stopRunning()
-                }
+            stopAllScanners()
+        }
+
+        deinit {
+            for obs in sessionObservers {
+                NotificationCenter.default.removeObserver(obs)
             }
         }
 
-        private func configureSessionAfterPermission() {
+        private func setupStatusOverlay() {
+            let label = UILabel()
+            label.translatesAutoresizingMaskIntoConstraints = false
+            label.textColor = .white
+            label.font = .preferredFont(forTextStyle: .footnote)
+            label.textAlignment = .center
+            label.numberOfLines = 2
+            label.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+            label.layer.cornerRadius = 10
+            label.layer.masksToBounds = true
+            label.text = "  正在准备摄像头，请对准电脑端配对二维码…  "
+            view.addSubview(label)
+            NSLayoutConstraint.activate([
+                label.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 16),
+                label.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+                label.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 20),
+                label.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -20),
+                label.heightAnchor.constraint(greaterThanOrEqualToConstant: 34)
+            ])
+            self.statusOverlayLabel = label
+        }
+
+        private func updateOverlayHint(_ text: String) {
+            statusOverlayLabel?.text = "  \(text)  "
+            if let label = statusOverlayLabel {
+                view.bringSubviewToFront(label)
+            }
+        }
+
+        private func configureAfterCameraPermission() {
             switch AVCaptureDevice.authorizationStatus(for: .video) {
             case .authorized:
-                setupCameraSession()
+                onDiagnosticStage?("qr_cam_auth", "authorized")
+                startPreferredScanner()
             case .notDetermined:
+                onDiagnosticStage?("qr_cam_auth", "requesting")
                 AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                     DispatchQueue.main.async {
+                        guard let self else { return }
+                        self.onDiagnosticStage?("qr_cam_auth", granted ? "granted" : "denied")
                         if granted {
-                            self?.setupCameraSession()
+                            self.startPreferredScanner()
                         } else {
-                            self?.onFailure?("未开启相机权限，你也可以使用「手动配对」输入 IP、6 位配对码与 8 位证书短码连接电脑。")
+                            self.onFailure?("未开启相机权限，你可点击下方「从相册/截图识码」或「改用手动配对」连接电脑。")
                         }
                     }
                 }
             default:
-                onFailure?("相机权限已关闭，请在 iPad 系统设置中允许相机访问，或直接使用下方的「手动配对」。")
+                onDiagnosticStage?("qr_cam_auth", "denied_or_restricted")
+                onFailure?("相机权限已关闭，请在 iPad 系统设置中允许相机访问，或使用「从相册/截图识码」/「手动配对」。")
             }
         }
 
-        private func setupCameraSession() {
+        private func startPreferredScanner() {
+            if DataScannerViewController.isSupported && DataScannerViewController.isAvailable {
+                if tryStartDataScanner() {
+                    return
+                }
+            }
+            onDiagnosticStage?("qr_engine", "avcapture_fallback")
+            setupAVCaptureFallback()
+        }
+
+        private func tryStartDataScanner() -> Bool {
+            let scanner = DataScannerViewController(
+                recognizedDataTypes: [.barcode(symbologies: [.qr])],
+                qualityLevel: .accurate,
+                recognizesMultipleItems: false,
+                isHighFrameRateTrackingEnabled: false,
+                isPinchToZoomEnabled: true,
+                isGuidanceEnabled: true,
+                isHighlightingEnabled: true
+            )
+            scanner.delegate = self
+
+            addChild(scanner)
+            scanner.view.frame = view.bounds
+            scanner.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            view.insertSubview(scanner.view, at: 0)
+            scanner.didMove(toParent: self)
+
+            do {
+                try scanner.startScanning()
+                self.dataScannerVC = scanner
+                onDiagnosticStage?("qr_engine", "datascanner_ok")
+                onDiagnosticStage?("qr_preview", "running")
+                updateOverlayHint("请将电脑端「手机互联」配对二维码置于取景框内")
+                return true
+            } catch {
+                scanner.willMove(toParent: nil)
+                scanner.view.removeFromSuperview()
+                scanner.removeFromParent()
+                onDiagnosticStage?("qr_engine", "datascanner_failed")
+                return false
+            }
+        }
+
+        private func setupAVCaptureFallback() {
+            let session = AVCaptureSession()
+            session.beginConfiguration()
+
+            if session.isMultitaskingCameraAccessSupported {
+                session.isMultitaskingCameraAccessEnabled = true
+            }
+
             let discovery = AVCaptureDevice.DiscoverySession(
-                deviceTypes: [.builtInWideAngleCamera],
+                deviceTypes: [.builtInWideAngleCamera, .builtInUltraWideCamera],
                 mediaType: .video,
                 position: .unspecified
             )
             guard let camera = discovery.devices.first(where: { $0.position == .back }) ?? discovery.devices.first,
                   let input = try? AVCaptureDeviceInput(device: camera),
                   session.canAddInput(input) else {
-                onFailure?("当前环境无法打开摄像头，请使用「手动配对」。")
+                session.commitConfiguration()
+                onDiagnosticStage?("qr_preview", "no_camera_input")
+                onFailure?("当前环境无法打开摄像头，请改用「从相册/截图识码」或「手动配对」。")
                 return
             }
             session.addInput(input)
 
             let output = AVCaptureMetadataOutput()
             guard session.canAddOutput(output) else {
-                onFailure?("无法初始化二维码识别通道，请使用「手动配对」。")
+                session.commitConfiguration()
+                onDiagnosticStage?("qr_preview", "no_metadata_output")
+                onFailure?("无法初始化二维码识别通道，请改用「从相册/截图识码」或「手动配对」。")
                 return
             }
             session.addOutput(output)
             output.setMetadataObjectsDelegate(self, queue: .main)
-            if output.availableMetadataObjectTypes.contains(.qr) {
-                output.metadataObjectTypes = [.qr]
+
+            guard output.availableMetadataObjectTypes.contains(.qr) else {
+                session.commitConfiguration()
+                onDiagnosticStage?("qr_preview", "qr_type_unsupported")
+                onFailure?("当前摄像头通道不支持二维码元数据识别，请使用「从相册/截图识码」或「手动配对」。")
+                return
             }
+            output.metadataObjectTypes = [.qr]
+            session.commitConfiguration()
 
             let layer = AVCaptureVideoPreviewLayer(session: session)
             layer.videoGravity = .resizeAspectFill
             layer.frame = view.bounds
-            view.layer.addSublayer(layer)
+            view.layer.insertSublayer(layer, at: 0)
             self.previewLayer = layer
+            self.captureSession = session
 
             let coordinator = AVCaptureDevice.RotationCoordinator(device: camera, previewLayer: layer)
             self.rotationCoordinator = coordinator
@@ -224,9 +381,50 @@ public struct IPadQRScannerSheet: UIViewControllerRepresentable {
                 }
             }
 
-            DispatchQueue.global(qos: .userInitiated).async { [session] in
+            registerSessionInterruptionObservers(for: session)
+            updateOverlayHint("请将电脑端「手机互联」配对二维码置于取景框内")
+            onDiagnosticStage?("qr_preview", "avcapture_starting")
+
+            DispatchQueue.global(qos: .userInitiated).async {
                 session.startRunning()
             }
+        }
+
+        private func registerSessionInterruptionObservers(for session: AVCaptureSession) {
+            let nc = NotificationCenter.default
+            let errObs = nc.addObserver(
+                forName: AVCaptureSession.runtimeErrorNotification,
+                object: session,
+                queue: .main
+            ) { [weak self] _ in
+                self?.onDiagnosticStage?("qr_preview", "runtime_error")
+                self?.updateOverlayHint("摄像头通道临时中断，可重试或改用相册识码 / 手动配对")
+            }
+
+            let intObs = nc.addObserver(
+                forName: AVCaptureSession.wasInterruptedNotification,
+                object: session,
+                queue: .main
+            ) { [weak self] _ in
+                self?.onDiagnosticStage?("qr_preview", "interrupted")
+                self?.updateOverlayHint("摄像头被分屏或系统临时暂停，恢复窗口后自动继续")
+            }
+
+            let endObs = nc.addObserver(
+                forName: AVCaptureSession.interruptionEndedNotification,
+                object: session,
+                queue: .main
+            ) { [weak self] _ in
+                self?.onDiagnosticStage?("qr_preview", "resumed")
+                self?.updateOverlayHint("请将电脑端「手机互联」配对二维码置于取景框内")
+                if !session.isRunning {
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        session.startRunning()
+                    }
+                }
+            }
+
+            sessionObservers = [errObs, intObs, endObs]
         }
 
         private func syncPreviewRotation() {
@@ -237,6 +435,55 @@ public struct IPadQRScannerSheet: UIViewControllerRepresentable {
             }
             connection.videoRotationAngle = angle
         }
+
+        private func stopAllScanners() {
+            rotationObservation?.invalidate()
+            rotationObservation = nil
+            dataScannerVC?.stopScanning()
+            if let session = captureSession, session.isRunning {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    session.stopRunning()
+                }
+            }
+        }
+
+        private func deliverScannedCodeOnce(_ raw: String) {
+            guard !hasDelivered else { return }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            hasDelivered = true
+            onDiagnosticStage?("qr_detected", "camera_ok")
+            stopAllScanners()
+            onCodeScanned?(trimmed)
+        }
+
+        // MARK: DataScannerViewControllerDelegate
+
+        public func dataScanner(_ dataScanner: DataScannerViewController, didAdd addedItems: [RecognizedItem], allItems: [RecognizedItem]) {
+            extractBarcodeFromItems(addedItems)
+        }
+
+        public func dataScanner(_ dataScanner: DataScannerViewController, didUpdate updatedItems: [RecognizedItem], allItems: [RecognizedItem]) {
+            extractBarcodeFromItems(updatedItems)
+        }
+
+        public func dataScanner(_ dataScanner: DataScannerViewController, didTapOn item: RecognizedItem) {
+            extractBarcodeFromItems([item])
+        }
+
+        private func extractBarcodeFromItems(_ items: [RecognizedItem]) {
+            guard !hasDelivered else { return }
+            for item in items {
+                if case .barcode(let barcode) = item,
+                   let payload = barcode.payloadStringValue,
+                   !payload.isEmpty {
+                    deliverScannedCodeOnce(payload)
+                    return
+                }
+            }
+        }
+
+        // MARK: AVCaptureMetadataOutputObjectsDelegate
 
         public func metadataOutput(
             _ output: AVCaptureMetadataOutput,
@@ -250,20 +497,36 @@ public struct IPadQRScannerSheet: UIViewControllerRepresentable {
                   !raw.isEmpty else {
                 return
             }
-            hasDelivered = true
-            onCodeScanned?(raw)
+            deliverScannedCodeOnce(raw)
         }
     }
 }
 
-// MARK: - 4. Apple Pencil 批注透明叠加画布 (PencilKit)
+// MARK: - 5. Apple Pencil 批注透明叠加画布 (PencilKit，A2：严防每次重绘抢夺文本焦点)
 
 public struct PencilAnnotationOverlay: UIViewRepresentable {
     public let canvasPixelSize: CGSize
     public let drawingData: Data?
     public let allowFingerDrawing: Bool
     public let isEditingInk: Bool
+    public let isWorkspaceActive: Bool
     public let onDrawingChanged: (Data?) -> Void
+
+    public init(
+        canvasPixelSize: CGSize,
+        drawingData: Data?,
+        allowFingerDrawing: Bool,
+        isEditingInk: Bool,
+        isWorkspaceActive: Bool = true,
+        onDrawingChanged: @escaping (Data?) -> Void
+    ) {
+        self.canvasPixelSize = canvasPixelSize
+        self.drawingData = drawingData
+        self.allowFingerDrawing = allowFingerDrawing
+        self.isEditingInk = isEditingInk
+        self.isWorkspaceActive = isWorkspaceActive
+        self.onDrawingChanged = onDrawingChanged
+    }
 
     public func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -281,7 +544,8 @@ public struct PencilAnnotationOverlay: UIViewRepresentable {
 
     public func updateUIView(_ canvas: PKCanvasView, context: Context) {
         context.coordinator.parent = self
-        canvas.isUserInteractionEnabled = isEditingInk
+        let effectiveEditing = isEditingInk && isWorkspaceActive
+        canvas.isUserInteractionEnabled = effectiveEditing
         canvas.drawingPolicy = allowFingerDrawing ? .anyInput : .pencilOnly
 
         if !context.coordinator.isUpdatingFromCanvas {
@@ -312,10 +576,19 @@ public struct PencilAnnotationOverlay: UIViewRepresentable {
             }
         }
 
-        context.coordinator.toolPicker.setVisible(isEditingInk, forFirstResponder: canvas)
-        if isEditingInk && !canvas.isFirstResponder {
-            canvas.becomeFirstResponder()
-        } else if !isEditingInk && canvas.isFirstResponder {
+        // A2：仅在用户主动从「非批注 -> 进入批注」的边沿请求 FirstResponder；绝不在后续每次 SwiftUI 视图刷新时从 TextField/TextEditor 抢走焦点！
+        let enteredEditingEdge = effectiveEditing && !context.coordinator.wasEffectiveEditing
+        let leftEditingEdge = !effectiveEditing && context.coordinator.wasEffectiveEditing
+        context.coordinator.wasEffectiveEditing = effectiveEditing
+
+        context.coordinator.toolPicker.setVisible(effectiveEditing, forFirstResponder: canvas)
+        if enteredEditingEdge && !canvas.isFirstResponder {
+            DispatchQueue.main.async {
+                if context.coordinator.wasEffectiveEditing && !canvas.isFirstResponder {
+                    canvas.becomeFirstResponder()
+                }
+            }
+        } else if (leftEditingEdge || !effectiveEditing) && canvas.isFirstResponder {
             canvas.resignFirstResponder()
         }
     }
@@ -325,6 +598,7 @@ public struct PencilAnnotationOverlay: UIViewRepresentable {
         let toolPicker = PKToolPicker()
         var isUpdatingFromCanvas = false
         var suppressCallback = false
+        var wasEffectiveEditing = false
 
         init(parent: PencilAnnotationOverlay) {
             self.parent = parent
@@ -340,7 +614,7 @@ public struct PencilAnnotationOverlay: UIViewRepresentable {
     }
 }
 
-// MARK: - 5. iPad 精准锚定系统分享面板与文件导出器（防 Popover 崩溃与错位）
+// MARK: - 6. iPad 精准锚定系统分享面板与文件导出器（A4 / B06：防 Popover 重入崩溃并诚实回报 completed 状态）
 
 public struct AnchoredShareTriggerView: UIViewRepresentable {
     @Binding public var pendingItemsToShare: [Any]?
@@ -349,6 +623,10 @@ public struct AnchoredShareTriggerView: UIViewRepresentable {
     public init(pendingItemsToShare: Binding<[Any]?>, onCompleted: @escaping (Bool) -> Void) {
         self._pendingItemsToShare = pendingItemsToShare
         self.onCompleted = onCompleted
+    }
+
+    public func makeCoordinator() -> Coordinator {
+        Coordinator()
     }
 
     public func makeUIView(context: Context) -> UIView {
@@ -360,8 +638,12 @@ public struct AnchoredShareTriggerView: UIViewRepresentable {
 
     public func updateUIView(_ anchorView: UIView, context: Context) {
         guard let items = pendingItemsToShare, !items.isEmpty else { return }
+        guard !context.coordinator.isPresenting else { return }
         guard anchorView.window != nil, let presenter = Self.topmostPresenter(from: anchorView) else { return }
         guard presenter.presentedViewController == nil else { return }
+
+        context.coordinator.isPresenting = true
+        let completion = onCompleted
 
         DispatchQueue.main.async {
             self.pendingItemsToShare = nil
@@ -374,10 +656,15 @@ public struct AnchoredShareTriggerView: UIViewRepresentable {
                 popover.permittedArrowDirections = .any
             }
             activityVC.completionWithItemsHandler = { _, completed, _, _ in
-                self.onCompleted(completed)
+                context.coordinator.isPresenting = false
+                completion(completed)
             }
             presenter.present(activityVC, animated: true)
         }
+    }
+
+    public final class Coordinator {
+        var isPresenting = false
     }
 
     private static func topmostPresenter(from view: UIView) -> UIViewController? {

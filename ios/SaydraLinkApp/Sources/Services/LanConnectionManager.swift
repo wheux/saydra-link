@@ -3,15 +3,17 @@ import Foundation
 import SaydraLinkCore
 
 /// App 级持有的局域网 WSS 长连接与重连状态机。
-/// - 严格校验证书 SHA-256 指纹与 `hello.serverId`；
-/// - 精准区分 4003 / `X-Saydra-Auth-Reason: revoked` 明确撤销、4001/4002 同设备替换、身份变更、普通 401 与网络抖动；
-/// - 仅维持单个退避重连任务，通过 `connectionGeneration` 彻底屏蔽旧连接迟到回调。
+/// - 严格校验证书 SHA-256 指纹与 `hello.serverId` / 显式整数 `protocolVersion == 1`；
+/// - 握手阶段使用 `.handshaking`（`isConnected == false`），仅在合法 `hello` 到达后才切换为 `.connected`；
+/// - 精准区分 4003 / `X-Saydra-Auth-Reason: revoked` 明确撤销、4001/4002 同设备替换、身份变更、普通 401、手动断开与网络抖动；
+/// - 仅维持单个退避重连任务，通过 `connectionGeneration` 彻底屏蔽旧连接迟到回调与跨主机误发。
 @MainActor
 public final class LanConnectionManager: ObservableObject {
     public enum ConnectionPhase: Equatable {
         case unpaired
         case disconnected(reason: String)
         case connecting(endpoint: String, attempt: Int)
+        case handshaking(pcName: String, endpoint: String)
         case connected(pcName: String, endpoint: String)
         case pausedByReplacement(message: String)
         case pausedByIdentityAlert(message: String)
@@ -20,6 +22,15 @@ public final class LanConnectionManager: ObservableObject {
         public var isConnected: Bool {
             if case .connected = self { return true }
             return false
+        }
+
+        public var isHandshakingOrConnecting: Bool {
+            switch self {
+            case .connecting, .handshaking:
+                return true
+            default:
+                return false
+            }
         }
     }
 
@@ -36,6 +47,7 @@ public final class LanConnectionManager: ObservableObject {
     @Published public private(set) var phase: ConnectionPhase = .unpaired
     @Published public private(set) var helloState: ServerHelloState?
     @Published public private(set) var lastTextFeedback: TextDeliveryFeedback?
+    @Published public var lastKeychainErrorMessage: String?
 
     /// 供 `SystemMicController` 订阅服务端入站事件与断线通知
     public var onServerEvent: ((InboundServerEvent) -> Void)?
@@ -48,72 +60,154 @@ public final class LanConnectionManager: ObservableObject {
         case explicitlyRevoked
         case identityMismatch
         case manualDisconnect
+        case hostSwitched
+    }
+
+    /// 当前连接代际号：每次重建或断开连接都会单调递增，用于跨连接/跨主机发送隔离。
+    public var currentConnectionGeneration: UInt64 {
+        connectionGeneration
+    }
+
+    internal var isManualDisconnectActive: Bool {
+        isManualDisconnect
+    }
+
+    private struct PendingTextWaiter {
+        let token: UUID
+        let continuation: CheckedContinuation<TextDeliveryFeedback, Never>
     }
 
     private let keychain: KeychainCredentialStore
     private let diagnostics: DiagnosticStore
+    private let helloTimeoutNanoseconds: UInt64
+    private let textAckTimeoutNanoseconds: UInt64
+
     private var urlSession: URLSession?
     private var webSocketTask: URLSessionWebSocketTask?
     private var connectionGeneration: UInt64 = 0
+    private var currentConnectedIP: String = ""
+    private var hasAuthenticatedInCurrentGeneration: Bool = false
     private var reconnectTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
+    private var helloTimeoutTask: Task<Void, Never>?
     private var reconnectAttempt: Int = 0
     private var isManualDisconnect: Bool = false
     private var desiredWireMode: WirePhoneMode = .systemMic
     private var lockSystemMicWireMode: Bool = false
     private var textTracker = TextSubmissionTracker()
-    private var pendingTextWaiters: [String: CheckedContinuation<TextDeliveryFeedback, Never>] = [:]
+    private var pendingTextWaiters: [String: [PendingTextWaiter]] = [:]
 
-    public init(keychain: KeychainCredentialStore, diagnostics: DiagnosticStore) {
+    /// 单测可注入拦截控制消息发送而不触达真实网络。
+    internal var testControlSenderOverride: ((String) -> Bool)?
+
+    public init(
+        keychain: KeychainCredentialStore,
+        diagnostics: DiagnosticStore,
+        helloTimeoutNanoseconds: UInt64 = 5_000_000_000,
+        textAckTimeoutNanoseconds: UInt64 = 8_000_000_000
+    ) {
         self.keychain = keychain
         self.diagnostics = diagnostics
+        self.helloTimeoutNanoseconds = helloTimeoutNanoseconds
+        self.textAckTimeoutNanoseconds = textAckTimeoutNanoseconds
         reloadHostsFromKeychain()
     }
 
     public func reloadHostsFromKeychain() {
-        let state = keychain.loadState()
-        pairedHosts = state.hosts
-        if let activeId = state.activeServerId,
-           let matched = state.hosts.first(where: { $0.serverId == activeId }) {
-            activeHost = matched
-        } else {
-            activeHost = state.hosts.first
-        }
-        if activeHost == nil {
-            phase = .unpaired
-        } else if phase == .unpaired {
-            phase = .disconnected(reason: "尚未连接电脑")
+        switch keychain.loadStateResult() {
+        case .success(let state):
+            lastKeychainErrorMessage = nil
+            pairedHosts = state.hosts
+            if let activeId = state.activeServerId,
+               let matched = state.hosts.first(where: { $0.serverId == activeId }) {
+                activeHost = matched
+            } else {
+                activeHost = state.hosts.first
+            }
+            if activeHost == nil {
+                phase = .unpaired
+            } else if phase == .unpaired {
+                phase = .disconnected(reason: "尚未连接电脑")
+            }
+        case .failure(let error):
+            // B11：Keychain 异常绝不视为空列表，不覆盖内存状态并明确告警
+            lastKeychainErrorMessage = error.localizedDescription
+            diagnostics.record(category: "keychain_read_err", code: "load_failed")
         }
     }
 
-    public func savePairedHostAndConnect(_ host: PairedHostCredential) {
-        let state = keychain.upsertHost(host, makeActive: true)
-        pairedHosts = state.hosts
-        activeHost = host
-        diagnostics.record(category: "pair_saved", code: "ok_fp_\(host.certShortCode)")
-        connect(reasonTag: "after_pair")
-    }
-
-    public func selectHost(_ host: PairedHostCredential) {
-        disconnect(reasonTag: "switch_host")
-        var state = keychain.loadState()
-        state.activeServerId = host.serverId
-        keychain.saveState(state)
-        activeHost = host
-        connect(reasonTag: "select_host")
-    }
-
-    public func forgetHost(serverId: String) {
-        if activeHost?.serverId == serverId {
-            onConnectionLost?(.manualDisconnect)
-            teardownCurrentSocket(markManual: true)
+    @discardableResult
+    public func savePairedHostAndConnect(_ host: PairedHostCredential) -> Bool {
+        switch keychain.upsertHostResult(host, makeActive: true) {
+        case .failure(let error):
+            lastKeychainErrorMessage = error.localizedDescription
+            diagnostics.record(category: "keychain_write_err", code: "upsert_failed")
+            return false
+        case .success(let state):
+            lastKeychainErrorMessage = nil
+            // B05：重新配对或更新地址/切换目标前，先终止旧连接上的通用麦会话，杜绝向新主机误推旧音频
+            if webSocketTask != nil || phase.isConnected || phase.isHandshakingOrConnecting {
+                onConnectionLost?(.hostSwitched)
+                teardownCurrentSocket(markManual: false)
+                helloState = nil
+            }
+            pairedHosts = state.hosts
+            activeHost = host
+            diagnostics.record(category: "pair_saved", code: "ok_fp_\(host.certShortCode)")
+            connect(reasonTag: "after_pair")
+            return true
         }
-        let state = keychain.removeHost(serverId: serverId)
-        pairedHosts = state.hosts
-        activeHost = state.hosts.first { $0.serverId == state.activeServerId } ?? state.hosts.first
-        helloState = nil
-        phase = activeHost == nil ? .unpaired : .disconnected(reason: "已断开连接")
-        diagnostics.record(category: "pair_removed", code: "user_forget")
+    }
+
+    @discardableResult
+    public func selectHost(_ host: PairedHostCredential) -> Bool {
+        if activeHost?.serverId == host.serverId, phase.isConnected {
+            return true
+        }
+        switch keychain.setActiveServerResult(host.serverId) {
+        case .failure(let error):
+            lastKeychainErrorMessage = error.localizedDescription
+            diagnostics.record(category: "keychain_write_err", code: "select_failed")
+            return false
+        case .success(let state):
+            lastKeychainErrorMessage = nil
+            onConnectionLost?(.hostSwitched)
+            teardownCurrentSocket(markManual: false)
+            helloState = nil
+            pairedHosts = state.hosts
+            activeHost = state.hosts.first { $0.serverId == host.serverId } ?? host
+            connect(reasonTag: "select_host")
+            return true
+        }
+    }
+
+    @discardableResult
+    public func forgetHost(serverId: String) -> Bool {
+        let deletingActiveHost = (activeHost?.serverId == serverId)
+
+        switch keychain.removeHostResult(serverId: serverId) {
+        case .failure(let error):
+            lastKeychainErrorMessage = error.localizedDescription
+            diagnostics.record(category: "keychain_write_err", code: "remove_failed")
+            return false
+        case .success(let state):
+            lastKeychainErrorMessage = nil
+            pairedHosts = state.hosts
+
+            // B08：删除非当前活动电脑时，仅更新已授权列表，绝不中断当前活动连接、清空 helloState 或停止通用麦
+            if deletingActiveHost {
+                onConnectionLost?(.manualDisconnect)
+                teardownCurrentSocket(markManual: true)
+                helloState = nil
+                activeHost = state.hosts.first { $0.serverId == state.activeServerId } ?? state.hosts.first
+                phase = activeHost == nil ? .unpaired : .disconnected(reason: "已断开连接")
+            } else if let currentActiveId = activeHost?.serverId,
+                      let refreshed = state.hosts.first(where: { $0.serverId == currentActiveId }) {
+                activeHost = refreshed
+            }
+            diagnostics.record(category: "pair_removed", code: deletingActiveHost ? "active_removed" : "inactive_removed")
+            return true
+        }
     }
 
     /// 通用麦处于启动/推流期间锁定线上模式为 `system_mic`，防止切页误发 `text`/`mic` 导致电脑端停止通用麦。
@@ -121,7 +215,9 @@ public final class LanConnectionManager: ObservableObject {
         lockSystemMicWireMode = locked
         if locked {
             desiredWireMode = .systemMic
-            _ = sendControlText(OutboundControlMessage.modeState(.systemMic))
+            if phase.isConnected {
+                _ = sendControlText(OutboundControlMessage.modeState(.systemMic))
+            }
         }
     }
 
@@ -149,9 +245,10 @@ public final class LanConnectionManager: ObservableObject {
     }
 
     public func reconnectIfAppropriate(reasonTag: String) {
-        guard activeHost != nil else { return }
+        // B07：用户明确手动断开后，App 回前台绝不擅自重连
+        guard activeHost != nil, !isManualDisconnect else { return }
         switch phase {
-        case .connected, .connecting, .pausedByIdentityAlert, .pausedByReplacement, .revoked, .unpaired:
+        case .connected, .connecting, .handshaking, .pausedByIdentityAlert, .pausedByReplacement, .revoked, .unpaired:
             return
         case .disconnected:
             connect(reasonTag: reasonTag)
@@ -171,55 +268,156 @@ public final class LanConnectionManager: ObservableObject {
     }
 
     @discardableResult
-    public func sendControlText(_ jsonText: String) -> Bool {
-        guard let task = webSocketTask, phase.isConnected else { return false }
-        task.send(.string(jsonText)) { _ in }
+    public func sendControlText(
+        _ jsonText: String,
+        expectedGeneration: UInt64? = nil,
+        onAsyncSendFailure: ((Error) -> Void)? = nil
+    ) -> Bool {
+        if let expected = expectedGeneration, expected != connectionGeneration {
+            return false
+        }
+        guard phase.isConnected else { return false }
+
+        if let override = testControlSenderOverride {
+            return override(jsonText)
+        }
+
+        guard let task = webSocketTask else { return false }
+        let sendGen = connectionGeneration
+        task.send(.string(jsonText)) { [weak self] error in
+            if let error {
+                Task { @MainActor [weak self] in
+                    guard let self, self.connectionGeneration == sendGen else { return }
+                    self.diagnostics.record(category: "ws_ctrl_send_err", code: "send_failed")
+                    onAsyncSendFailure?(error)
+                }
+            }
+        }
         return true
     }
 
-    public func sendBinaryAudioFrame(_ frameData: Data) async -> Bool {
+    public func sendBinaryAudioFrame(_ frameData: Data, expectedGeneration: UInt64? = nil) async -> Bool {
+        if let expected = expectedGeneration, expected != connectionGeneration {
+            return false
+        }
         guard let task = webSocketTask, phase.isConnected else { return false }
+        let sendGen = connectionGeneration
         do {
             try await task.send(.data(frameData))
-            return true
+            return self.connectionGeneration == sendGen
         } catch {
+            diagnostics.record(category: "ws_audio_send_err", code: "send_failed")
             return false
         }
     }
 
-    /// 发送文字到电脑端（带 `msgId` 幂等追踪与 8 秒超时保护；超时保留原稿，未改稿重试沿用同一 `msgId`）。
+    /// 发送文字到电脑端（带 `msgId` 幂等追踪、多等待者 token 隔离与 8 秒超时保护；超时保留原稿，未改稿重试沿用同一 `msgId`）。
     public func sendTextToPC(text: String, refine: String = "raw") async -> TextDeliveryFeedback {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return TextDeliveryFeedback(msgId: "", status: "empty", message: "发送内容不能为空", isSuccess: false)
         }
-        guard phase.isConnected, webSocketTask != nil else {
-            return TextDeliveryFeedback(msgId: "", status: "offline", message: "当前未连接电脑，原稿已保留", isSuccess: false)
+        guard phase.isConnected, (webSocketTask != nil || testControlSenderOverride != nil) else {
+            return TextDeliveryFeedback(msgId: "", status: "offline", message: "当前未连接或尚未完成握手，原稿已保留", isSuccess: false)
         }
 
         let msgId = textTracker.prepareMsgId(for: trimmed, refine: refine)
+        let waiterToken = UUID()
+        let sendGen = connectionGeneration
         if !lockSystemMicWireMode {
-            _ = sendControlText(OutboundControlMessage.modeState(.text))
+            _ = sendControlText(OutboundControlMessage.modeState(.text), expectedGeneration: sendGen)
         }
         let payload = OutboundControlMessage.textSend(msgId: msgId, text: trimmed, refine: refine)
-        _ = sendControlText(payload)
 
         let feedback = await withCheckedContinuation { (cont: CheckedContinuation<TextDeliveryFeedback, Never>) in
-            pendingTextWaiters[msgId] = cont
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 8_000_000_000)
-                guard let self, let waiter = self.pendingTextWaiters.removeValue(forKey: msgId) else { return }
-                let timeoutRes = TextDeliveryFeedback(
+            pendingTextWaiters[msgId, default: []].append(PendingTextWaiter(token: waiterToken, continuation: cont))
+
+            let accepted = sendControlText(payload, expectedGeneration: sendGen) { [weak self] _ in
+                self?.resolveSingleTextWaiter(
                     msgId: msgId,
-                    status: "timeout",
-                    message: "等待电脑确认超时，原稿已保留（未修改直接重试将自动防重）",
-                    isSuccess: false
+                    token: waiterToken,
+                    feedback: TextDeliveryFeedback(
+                        msgId: msgId,
+                        status: "send_failed",
+                        message: "发送文本到电脑失败，原稿已保留，可稍后重试",
+                        isSuccess: false
+                    )
                 )
-                waiter.resume(returning: timeoutRes)
+            }
+            if !accepted {
+                resolveSingleTextWaiter(
+                    msgId: msgId,
+                    token: waiterToken,
+                    feedback: TextDeliveryFeedback(
+                        msgId: msgId,
+                        status: "offline",
+                        message: "当前未连接电脑，原稿已保留",
+                        isSuccess: false
+                    )
+                )
+                return
+            }
+
+            let timeoutNs = textAckTimeoutNanoseconds
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: timeoutNs)
+                guard let self else { return }
+                self.resolveSingleTextWaiter(
+                    msgId: msgId,
+                    token: waiterToken,
+                    feedback: TextDeliveryFeedback(
+                        msgId: msgId,
+                        status: "timeout",
+                        message: "等待电脑确认超时，原稿已保留（未修改直接重试将自动防重）",
+                        isSuccess: false
+                    )
+                )
             }
         }
         lastTextFeedback = feedback
         return feedback
+    }
+
+    // MARK: - 内部等待者管理（B10 多等待者 token 精准隔离）
+
+    private func resolveSingleTextWaiter(msgId: String, token: UUID, feedback: TextDeliveryFeedback) {
+        guard var list = pendingTextWaiters[msgId],
+              let idx = list.firstIndex(where: { $0.token == token }) else {
+            return
+        }
+        let waiter = list.remove(at: idx)
+        if list.isEmpty {
+            pendingTextWaiters.removeValue(forKey: msgId)
+        } else {
+            pendingTextWaiters[msgId] = list
+        }
+        waiter.continuation.resume(returning: feedback)
+    }
+
+    private func resolveAllTextWaiters(for msgId: String, feedback: TextDeliveryFeedback) -> Bool {
+        guard let list = pendingTextWaiters.removeValue(forKey: msgId), !list.isEmpty else {
+            return false
+        }
+        for waiter in list {
+            waiter.continuation.resume(returning: feedback)
+        }
+        return true
+    }
+
+    private func failAllPendingTextWaiters(message: String) {
+        let allWaiters = pendingTextWaiters
+        pendingTextWaiters.removeAll()
+        for (msgId, list) in allWaiters {
+            let feedback = TextDeliveryFeedback(
+                msgId: msgId,
+                status: "disconnected",
+                message: message,
+                isSuccess: false
+            )
+            for waiter in list {
+                waiter.continuation.resume(returning: feedback)
+            }
+        }
     }
 
     // MARK: - 内部 WebSocket 建立与代际隔离
@@ -229,10 +427,13 @@ public final class LanConnectionManager: ObservableObject {
             isManualDisconnect = true
         }
         connectionGeneration &+= 1
+        hasAuthenticatedInCurrentGeneration = false
         reconnectTask?.cancel()
         reconnectTask = nil
         heartbeatTask?.cancel()
         heartbeatTask = nil
+        helloTimeoutTask?.cancel()
+        helloTimeoutTask = nil
 
         let oldTask = webSocketTask
         let oldSession = urlSession
@@ -244,19 +445,6 @@ public final class LanConnectionManager: ObservableObject {
         failAllPendingTextWaiters(message: "连接已中断，原稿已保留")
     }
 
-    private func failAllPendingTextWaiters(message: String) {
-        let waiters = pendingTextWaiters
-        pendingTextWaiters.removeAll()
-        for (msgId, waiter) in waiters {
-            waiter.resume(returning: TextDeliveryFeedback(
-                msgId: msgId,
-                status: "disconnected",
-                message: message,
-                isSuccess: false
-            ))
-        }
-    }
-
     private func openSocket(for target: PairedHostCredential, candidateIndex: Int) {
         teardownCurrentSocket(markManual: false)
         let gen = connectionGeneration
@@ -264,6 +452,7 @@ public final class LanConnectionManager: ObservableObject {
         let ip = candidateIndex == 0
             ? target.activeIP
             : candidateIPs[candidateIndex % candidateIPs.count]
+        currentConnectedIP = ip
 
         let endpoint = "\(ip):\(target.port)"
         phase = .connecting(endpoint: endpoint, attempt: reconnectAttempt)
@@ -325,10 +514,26 @@ public final class LanConnectionManager: ObservableObject {
     private func handleSocketOpened(generation: UInt64, target: PairedHostCredential, connectedIP: String) {
         guard generation == connectionGeneration else { return }
         reconnectAttempt = 0
-        phase = .connected(pcName: target.pcName, endpoint: "\(connectedIP):\(target.port)")
-        diagnostics.record(category: "ws_open", code: "ok")
-        _ = sendControlText(OutboundControlMessage.modeState(lockSystemMicWireMode ? .systemMic : desiredWireMode))
+        currentConnectedIP = connectedIP
+        hasAuthenticatedInCurrentGeneration = false
+        // B09：刚建链进入 handshaking（isConnected == false），必须等待严格校验通过的 hello 后才切入 connected
+        phase = .handshaking(pcName: target.pcName, endpoint: "\(connectedIP):\(target.port)")
+        diagnostics.record(category: "ws_open", code: "handshaking")
+        startHelloTimeout(generation: generation)
         startHeartbeat(generation: generation)
+    }
+
+    private func startHelloTimeout(generation: UInt64) {
+        helloTimeoutTask?.cancel()
+        let timeoutNs = helloTimeoutNanoseconds
+        helloTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: timeoutNs)
+            guard let self, !Task.isCancelled, self.connectionGeneration == generation else { return }
+            if case .handshaking = self.phase {
+                self.diagnostics.record(category: "ws_hello_timeout", code: "no_valid_hello")
+                self.handleTransientDisconnect(message: "等待电脑端握手信息（hello）超时，正在重连…")
+            }
+        }
     }
 
     private func startHeartbeat(generation: UInt64) {
@@ -370,24 +575,41 @@ public final class LanConnectionManager: ObservableObject {
 
     private func processInboundText(_ rawText: String, target: PairedHostCredential, generation: UInt64) {
         guard generation == connectionGeneration,
-              let event = InboundServerEvent.parse(rawText: rawText, fallbackHost: target) else {
+              let event = InboundServerEvent.parse(rawText: rawText, fallbackHost: target, strictHello: true) else {
             return
         }
 
         switch event {
+        case .helloInvalid(let err):
+            helloTimeoutTask?.cancel()
+            helloTimeoutTask = nil
+            diagnostics.record(category: "ws_hello_invalid", code: "strict_rejected")
+            handleIdentityAlert(message: err.localizedDescription)
+
         case .hello(let hello):
             if hello.protocolVersion != 1 {
                 handleIdentityAlert(message: "电脑端协议版本不兼容（v=\(hello.protocolVersion)），已停止发送")
                 return
             }
-            if !target.serverId.isEmpty && !hello.serverId.isEmpty && target.serverId != hello.serverId {
+            if !target.serverId.isEmpty && target.serverId != hello.serverId {
                 handleIdentityAlert(message: "电脑身份（serverId）发生变化，已阻止发送凭据与音频，请复核电脑身份")
                 return
             }
-            let wasFirstHello = (helloState == nil)
+
+            helloTimeoutTask?.cancel()
+            helloTimeoutTask = nil
             helloState = hello
-            phase = .connected(pcName: hello.pcName, endpoint: "\(target.activeIP):\(target.port)")
-            if wasFirstHello {
+            let epIP = currentConnectedIP.isEmpty ? target.activeIP : currentConnectedIP
+            phase = .connected(pcName: hello.pcName, endpoint: "\(epIP):\(target.port)")
+
+            // 同一连接代际内仅在首次通过严格 hello 校验时触发一次认证回调与初始模式同步
+            if !hasAuthenticatedInCurrentGeneration {
+                hasAuthenticatedInCurrentGeneration = true
+                diagnostics.record(category: "ws_hello", code: "ok_v\(hello.protocolVersion)")
+                _ = sendControlText(
+                    OutboundControlMessage.modeState(lockSystemMicWireMode ? .systemMic : desiredWireMode),
+                    expectedGeneration: generation
+                )
                 onReconnectedAuthenticated?(target, hello)
             }
             onServerEvent?(event)
@@ -397,15 +619,12 @@ public final class LanConnectionManager: ObservableObject {
                 textTracker.markCompleted(msgId: msgId)
             }
             let feedback = describeTextAck(msgId: msgId, status: status, reason: reason)
-            if let waiter = pendingTextWaiters.removeValue(forKey: msgId) {
-                waiter.resume(returning: feedback)
-            } else {
+            if !resolveAllTextWaiters(for: msgId, feedback: feedback) {
                 lastTextFeedback = feedback
             }
             onServerEvent?(event)
 
         case .remoteTrigger(let triggerId, let action, _):
-            // 交接书 4.2.8：独立远程触发听写属下一阶段，必须诚实返回 ok=false 与清晰原因，严禁假装已开始
             let ack = OutboundControlMessage.remoteAck(
                 triggerId: triggerId,
                 action: action,
@@ -413,7 +632,7 @@ public final class LanConnectionManager: ObservableObject {
                 reason: "ipad_phase1_not_enabled",
                 detail: "iPad 端首版未启用电脑远程触发独立听写；开启通用麦供音期间，电脑端快捷键可直接从 48kHz 音频流分流听写"
             )
-            _ = sendControlText(ack)
+            _ = sendControlText(ack, expectedGeneration: generation)
             diagnostics.record(category: "remote_trigger", code: "nack_\(action)")
 
         default:
@@ -456,7 +675,6 @@ public final class LanConnectionManager: ObservableObject {
             return
         }
         if code == 4001 || code == 4002 {
-            // 同设备新连接替换旧连接：暂停抢连，保留配对
             onConnectionLost?(.replacedByPeer)
             teardownCurrentSocket(markManual: false)
             helloState = nil
@@ -500,7 +718,6 @@ public final class LanConnectionManager: ObservableObject {
             }
 
             if http.statusCode == 401 {
-                // 非明确撤销的 401：绝不自动删除本地配对，也不死循环刷请求
                 onConnectionLost?(.networkTransient)
                 teardownCurrentSocket(markManual: false)
                 helloState = nil
@@ -523,9 +740,13 @@ public final class LanConnectionManager: ObservableObject {
         teardownCurrentSocket(markManual: true)
         helloState = nil
         if let sid = revokedId {
-            let state = keychain.removeHost(serverId: sid)
-            pairedHosts = state.hosts
-            activeHost = state.hosts.first
+            switch keychain.removeHostResult(serverId: sid) {
+            case .success(let state):
+                pairedHosts = state.hosts
+                activeHost = state.hosts.first
+            case .failure(let error):
+                lastKeychainErrorMessage = error.localizedDescription
+            }
         }
         diagnostics.record(category: "auth_revoked", code: "removed_credential")
         phase = .revoked(message: message)
@@ -540,13 +761,12 @@ public final class LanConnectionManager: ObservableObject {
     }
 
     private func handleTransientDisconnect(message: String) {
-        guard !isManualDisconnect, let target = activeHost else { return }
+        guard !isManualDisconnect, activeHost != nil else { return }
         onConnectionLost?(.networkTransient)
         teardownCurrentSocket(markManual: false)
         helloState = nil
         phase = .disconnected(reason: message)
 
-        // 1、2、4、8 秒指数退避 + 0~350ms 随机抖动，仅维持唯一一个重连任务
         let shift = min(reconnectAttempt, 3)
         let baseSeconds = Double(1 << shift)
         let jitterSeconds = Double.random(in: 0.0...0.35)
@@ -559,6 +779,18 @@ public final class LanConnectionManager: ObservableObject {
             guard let self, !Task.isCancelled, !self.isManualDisconnect, let host = self.activeHost else { return }
             self.openSocket(for: host, candidateIndex: attemptIndex)
         }
-        _ = target
+    }
+
+    // MARK: - 单元测试专用内部入口（仅用于状态机与协议回归验证）
+
+    internal func simulateSocketOpenedHandshakingForTesting(target: PairedHostCredential, ip: String? = nil) {
+        activeHost = target
+        connectionGeneration &+= 1
+        handleSocketOpened(generation: connectionGeneration, target: target, connectedIP: ip ?? target.activeIP)
+    }
+
+    internal func simulateInboundRawTextForTesting(_ rawText: String) {
+        guard let target = activeHost else { return }
+        processInboundText(rawText, target: target, generation: connectionGeneration)
     }
 }

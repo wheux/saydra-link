@@ -2,14 +2,25 @@ import Combine
 import Foundation
 import SaydraLinkCore
 
-/// App 级持有的分段 AI 草稿持久化仓库（保留未发送草稿、撤销历史与上一版手改预览）。
+/// App 级持有的分段 AI 草稿持久化仓库（保留未发送草稿、未提交输入缓冲、角色标签、撤销历史与上一版手改预览）。
+/// - 向后兼容既有 `ai_draft_v1.json` 文件：既可读取旧版纯 `DraftWorkspaceModel` 格式，也能完整持久化新版输入缓冲与角色（B15）。
 @MainActor
 public final class DraftWorkspaceStore: ObservableObject {
+    private struct PersistedWorkspaceEnvelope: Codable {
+        var model: DraftWorkspaceModel
+        var draftInputBuffer: String
+        var currentRole: DraftPartRole
+    }
+
     @Published public var model: DraftWorkspaceModel = DraftWorkspaceModel() {
         didSet { scheduleSave() }
     }
-    @Published public var currentRole: DraftPartRole = .requirement
-    @Published public var draftInputBuffer: String = ""
+    @Published public var currentRole: DraftPartRole = .requirement {
+        didSet { scheduleSave() }
+    }
+    @Published public var draftInputBuffer: String = "" {
+        didSet { scheduleSave() }
+    }
     @Published public var isCollectingSegments: Bool = false
     @Published public var showOriginalComparison: Bool = false
     @Published public var requestPCRefineWhenSending: Bool = false
@@ -19,17 +30,22 @@ public final class DraftWorkspaceStore: ObservableObject {
     private var saveTask: Task<Void, Never>?
     private var isRestoring = false
 
-    public init() {
-        let baseDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let folder = baseDir.appendingPathComponent("SaydraAIDraftWorkspace", isDirectory: true)
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        var res = URLResourceValues()
-        res.isExcludedFromBackup = true
-        var mutableFolder = folder
-        try? mutableFolder.setResourceValues(res)
-
-        self.storageURL = folder.appendingPathComponent("ai_draft_v1.json")
+    public init(storageURL: URL? = nil) {
+        if let customURL = storageURL {
+            self.storageURL = customURL
+            let folder = customURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        } else {
+            let baseDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            let folder = baseDir.appendingPathComponent("SaydraAIDraftWorkspace", isDirectory: true)
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            var res = URLResourceValues()
+            res.isExcludedFromBackup = true
+            var mutableFolder = folder
+            try? mutableFolder.setResourceValues(res)
+            self.storageURL = folder.appendingPathComponent("ai_draft_v1.json")
+        }
         restoreFromDisk()
     }
 
@@ -58,10 +74,29 @@ public final class DraftWorkspaceStore: ObservableObject {
         }
     }
 
+    /// B15：App 进入后台或非活动前立即同步落盘，防止防抖任务尚未触发即被系统挂起导致丢稿。
+    public func flushSaveNow() {
+        guard !isRestoring else { return }
+        saveTask?.cancel()
+        saveTask = nil
+        let snapshot = PersistedWorkspaceEnvelope(
+            model: model,
+            draftInputBuffer: draftInputBuffer,
+            currentRole: currentRole
+        )
+        if let data = try? JSONEncoder().encode(snapshot) {
+            try? data.write(to: storageURL, options: .atomic)
+        }
+    }
+
     private func scheduleSave() {
         guard !isRestoring else { return }
         saveTask?.cancel()
-        let snapshot = model
+        let snapshot = PersistedWorkspaceEnvelope(
+            model: model,
+            draftInputBuffer: draftInputBuffer,
+            currentRole: currentRole
+        )
         let url = storageURL
         saveTask = Task {
             try? await Task.sleep(nanoseconds: 250_000_000)
@@ -71,12 +106,17 @@ public final class DraftWorkspaceStore: ObservableObject {
     }
 
     private func restoreFromDisk() {
-        guard let data = try? Data(contentsOf: storageURL),
-              let decoded = try? JSONDecoder().decode(DraftWorkspaceModel.self, from: data) else {
-            return
-        }
+        guard let data = try? Data(contentsOf: storageURL) else { return }
         isRestoring = true
-        model = decoded
-        isRestoring = false
+        defer { isRestoring = false }
+
+        if let envelope = try? JSONDecoder().decode(PersistedWorkspaceEnvelope.self, from: data) {
+            model = envelope.model
+            draftInputBuffer = envelope.draftInputBuffer
+            currentRole = envelope.currentRole
+        } else if let legacyModel = try? JSONDecoder().decode(DraftWorkspaceModel.self, from: data) {
+            // 100% 向后兼容 0.7.0 build 10 的旧版草稿文件
+            model = legacyModel
+        }
     }
 }

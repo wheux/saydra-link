@@ -9,6 +9,14 @@ public enum WorkspaceTab: String, CaseIterable, Identifiable {
 
     public var id: String { rawValue }
 
+    public var accessibilityKey: String {
+        switch self {
+        case .capture: return "capture"
+        case .aiDraft: return "ai_draft"
+        case .systemMic: return "system_mic"
+        }
+    }
+
     public var iconName: String {
         switch self {
         case .capture:
@@ -21,12 +29,13 @@ public enum WorkspaceTab: String, CaseIterable, Identifiable {
     }
 }
 
-/// App 级根对象：独立持有音频、连接、拍题草稿、AI 草稿、配对凭据和脱敏诊断。
+/// App 级根对象：独立持有音频仲裁器、通用麦、连接、拍题草稿、AI 草稿、配对凭据和脱敏诊断。
 /// - 严禁由任何子视图持有或随页面切换销毁。
 @MainActor
 public final class AppEnvironment: ObservableObject {
     public let diagnostics: DiagnosticStore
     public let keychain: KeychainCredentialStore
+    public let audioArbiter: AudioCaptureArbiter
     public let lanManager: LanConnectionManager
     public let micController: SystemMicController
     public let captureStore: QuestionCaptureStore
@@ -35,31 +44,80 @@ public final class AppEnvironment: ObservableObject {
     @Published public var selectedTab: WorkspaceTab = .capture
     @Published public var showSettingsSheet: Bool = false
 
-    public init() {
+    public init(autoConnectOnLaunch: Bool = true) {
         let diag = DiagnosticStore()
         let kc = KeychainCredentialStore()
+        let arbiter = AudioCaptureArbiter()
         let lan = LanConnectionManager(keychain: kc, diagnostics: diag)
-        let mic = SystemMicController(lanManager: lan, diagnostics: diag)
+        let mic = SystemMicController(lanManager: lan, diagnostics: diag, arbiter: arbiter)
         let capture = QuestionCaptureStore()
         let draft = DraftWorkspaceStore()
 
         self.diagnostics = diag
         self.keychain = kc
+        self.audioArbiter = arbiter
         self.lanManager = lan
         self.micController = mic
         self.captureStore = capture
         self.draftStore = draft
 
         // 若本地已有已配对电脑，启动后尝试后台静默建立加密连接（不主动弹窗索要局域网权限，除非已保存目标电脑）
-        if lan.activeHost != nil {
+        if autoConnectOnLaunch, lan.activeHost != nil {
             lan.connect(reasonTag: "app_launch")
+        }
+    }
+
+    public func selectTab(_ tab: WorkspaceTab) {
+        guard selectedTab != tab else { return }
+        selectedTab = tab
+    }
+}
+
+/// 独立观测 `LanConnectionManager` 的实时连接状态圆点（B18：无需切页即可随连接状态实时变色）。
+public struct ConnectionStatusDotView: View {
+    @ObservedObject var lanManager: LanConnectionManager
+
+    public init(lanManager: LanConnectionManager) {
+        self.lanManager = lanManager
+    }
+
+    public var body: some View {
+        Circle()
+            .fill(dotColor)
+            .frame(width: 8, height: 8)
+            .accessibilityLabel(statusAccessibilityLabel)
+    }
+
+    private var dotColor: Color {
+        switch lanManager.phase {
+        case .connected:
+            return SaydraTheme.primaryAccent
+        case .connecting, .handshaking:
+            return .orange
+        case .pausedByIdentityAlert, .pausedByReplacement, .revoked:
+            return .red
+        case .unpaired, .disconnected:
+            return Color.secondary.opacity(0.35)
+        }
+    }
+
+    private var statusAccessibilityLabel: String {
+        switch lanManager.phase {
+        case .connected:
+            return "已连接电脑"
+        case .connecting, .handshaking:
+            return "正在连接或握手"
+        case .pausedByIdentityAlert, .pausedByReplacement, .revoked:
+            return "连接异常需要处理"
+        case .unpaired, .disconnected:
+            return "未连接电脑"
         }
     }
 }
 
 /// 自适应主导航容器：
-/// - 宽屏使用 `NavigationSplitView`（左栏三项导航「拍题」「AI 草稿」「通用麦」与底部「设置」），窄分屏自动切单列；
-/// - 不按设备名称写死尺寸；
+/// - 宽屏使用 `NavigationSplitView`（左栏采用确定性显式按钮列表，彻底修复 SwiftUI List(selection:) 可选 tag 类型错配导致切页无响应 A1）；
+/// - 窄分屏自动切单列分段切换；
 /// - 通过 ZStack 保活三个工作区视图，切换标签时 100% 保留滚动位置、编辑状态与通用麦推流会话。
 public struct RootNavigationView: View {
     @ObservedObject var env: AppEnvironment
@@ -108,14 +166,18 @@ public struct RootNavigationView: View {
                 .padding(.top, 12)
                 .padding(.bottom, 8)
 
-                List(WorkspaceTab.allCases, selection: Binding<WorkspaceTab?>(
-                    get: { env.selectedTab },
-                    set: { if let tab = $0 { env.selectedTab = tab } }
-                )) { tab in
-                    Label(tab.rawValue, systemImage: tab.iconName)
-                        .tag(Optional(tab))
+                // A1：显式确定性导航行，整行可点击、选中态高亮明确，避免 List(selection:) Optional<Optional<T>> 错配
+                ScrollView {
+                    VStack(spacing: 6) {
+                        ForEach(WorkspaceTab.allCases) { tab in
+                            sidebarNavigationRow(for: tab)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
                 }
-                .listStyle(.sidebar)
+
+                Spacer(minLength: 8)
 
                 Divider()
 
@@ -126,7 +188,7 @@ public struct RootNavigationView: View {
                         Image(systemName: "gearshape")
                         Text("设置")
                         Spacer()
-                        connectionDot
+                        ConnectionStatusDotView(lanManager: env.lanManager)
                     }
                     .font(.body)
                     .padding(.horizontal, 16)
@@ -134,11 +196,45 @@ public struct RootNavigationView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("sidebar_settings_button")
             }
             .navigationSplitViewColumnWidth(min: 175, ideal: 195, max: 230)
         } detail: {
             keptAliveWorkspacesStack
         }
+    }
+
+    private func sidebarNavigationRow(for tab: WorkspaceTab) -> some View {
+        let isSelected = (env.selectedTab == tab)
+        return Button {
+            env.selectTab(tab)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: tab.iconName)
+                    .font(.body.weight(isSelected ? .semibold : .regular))
+                    .frame(width: 22)
+                Text(tab.rawValue)
+                    .font(.body.weight(isSelected ? .semibold : .regular))
+                Spacer()
+                if tab == .systemMic && env.micController.status.isActiveOrStarting {
+                    Circle()
+                        .fill(env.micController.isMuted ? Color.orange : SaydraTheme.primaryAccent)
+                        .frame(width: 8, height: 8)
+                }
+            }
+            .foregroundStyle(isSelected ? SaydraTheme.primaryAccent : Color.primary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(isSelected ? SaydraTheme.primaryAccent.opacity(0.14) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+        .accessibilityIdentifier("sidebar_tab_\(tab.accessibilityKey)")
     }
 
     private var compactSingleColumnLayout: some View {
@@ -159,7 +255,7 @@ public struct RootNavigationView: View {
                         Image(systemName: "gearshape")
                             .font(.body.weight(.medium))
                             .padding(7)
-                        connectionDot
+                        ConnectionStatusDotView(lanManager: env.lanManager)
                     }
                 }
                 .buttonStyle(.plain)
@@ -175,13 +271,15 @@ public struct RootNavigationView: View {
         }
     }
 
-    /// 三个工作区并存保活，仅控制透明度与命中测试，确保每个工作区的滚动位置与输入焦点不因切页丢失，也不触发任何销毁回调。
+    /// 三个工作区并存保活，仅控制透明度与命中测试，同时传入 `isActiveTab` 便于非活动页释放 PencilKit 焦点（A2）。
     private var keptAliveWorkspacesStack: some View {
         ZStack {
             CaptureWorkspaceView(
                 store: env.captureStore,
                 lanManager: env.lanManager,
-                micController: env.micController
+                micController: env.micController,
+                audioArbiter: env.audioArbiter,
+                isActiveTab: env.selectedTab == .capture
             )
             .opacity(env.selectedTab == .capture ? 1 : 0)
             .allowsHitTesting(env.selectedTab == .capture)
@@ -190,7 +288,9 @@ public struct RootNavigationView: View {
             AIDraftWorkspaceView(
                 store: env.draftStore,
                 lanManager: env.lanManager,
-                micController: env.micController
+                micController: env.micController,
+                audioArbiter: env.audioArbiter,
+                isActiveTab: env.selectedTab == .aiDraft
             )
             .opacity(env.selectedTab == .aiDraft ? 1 : 0)
             .allowsHitTesting(env.selectedTab == .aiDraft)
@@ -207,19 +307,13 @@ public struct RootNavigationView: View {
         }
     }
 
-    private var connectionDot: some View {
-        Circle()
-            .fill(env.lanManager.phase.isConnected ? SaydraTheme.primaryAccent : Color.secondary.opacity(0.35))
-            .frame(width: 8, height: 8)
-    }
-
     private var keyboardShortcutsHiddenGroup: some View {
         Group {
-            Button("") { env.selectedTab = .capture }
+            Button("") { env.selectTab(.capture) }
                 .keyboardShortcut("1", modifiers: [.command])
-            Button("") { env.selectedTab = .aiDraft }
+            Button("") { env.selectTab(.aiDraft) }
                 .keyboardShortcut("2", modifiers: [.command])
-            Button("") { env.selectedTab = .systemMic }
+            Button("") { env.selectTab(.systemMic) }
                 .keyboardShortcut("3", modifiers: [.command])
             Button("") { env.showSettingsSheet = true }
                 .keyboardShortcut(",", modifiers: [.command])

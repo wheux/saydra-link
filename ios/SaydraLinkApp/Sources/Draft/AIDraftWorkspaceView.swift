@@ -4,14 +4,21 @@ import UIKit
 
 /// 分段 AI 草稿工作区（对齐 `Saydra-Link-AI-preview.png` 与交接规格书第 3 / 4.3 节）。
 /// - 每次听写或键入追加一段，不靠长录音跨越长时间思考；
-/// - 支持角色标记（要求/背景/限制/验收/问题）、排序、单段修改、撤销删除、原文对照与改口纠错；
-/// - 模板支持「直接提问」「先讨论」「交给 Codex」，未经确认绝不自动发送，且调整片段时不丢失上一版手改预览。
+/// - 接入 App 级 `AudioCaptureArbiter`，与拍题口述及通用麦统一互斥（B04）；
+/// - 整框点击获焦并稳定保持输入焦点，不因切页或尺寸变化丢失输入缓冲（A2 / B15）。
 public struct AIDraftWorkspaceView: View {
+    private enum DraftInputFocus: Hashable {
+        case segmentBuffer
+        case manualPreview
+    }
+
     @ObservedObject var store: DraftWorkspaceStore
     @ObservedObject var lanManager: LanConnectionManager
     @ObservedObject var micController: SystemMicController
-    @StateObject private var speechDictator = LocalSpeechDictator()
+    @StateObject private var speechDictator: LocalSpeechDictator
+    let isActiveTab: Bool
 
+    @FocusState private var focusedField: DraftInputFocus?
     @State private var showClearConfirmation = false
     @State private var showSendToPCConfirmation = false
     @State private var isSendingToPC = false
@@ -20,11 +27,15 @@ public struct AIDraftWorkspaceView: View {
     public init(
         store: DraftWorkspaceStore,
         lanManager: LanConnectionManager,
-        micController: SystemMicController
+        micController: SystemMicController,
+        audioArbiter: AudioCaptureArbiter? = nil,
+        isActiveTab: Bool = true
     ) {
         self.store = store
         self.lanManager = lanManager
         self.micController = micController
+        self._speechDictator = StateObject(wrappedValue: LocalSpeechDictator(arbiter: audioArbiter))
+        self.isActiveTab = isActiveTab
     }
 
     public var body: some View {
@@ -54,6 +65,11 @@ public struct AIDraftWorkspaceView: View {
             .scrollDismissesKeyboard(.interactively)
         }
         .background(SaydraTheme.canvasBackground.ignoresSafeArea())
+        .onChange(of: isActiveTab) { _, active in
+            if !active {
+                focusedField = nil
+            }
+        }
         .confirmationDialog(
             "确定清空全部口述片段与当前指令预览吗？",
             isPresented: $showClearConfirmation,
@@ -88,7 +104,7 @@ public struct AIDraftWorkspaceView: View {
             }
             Spacer()
             Button {
-                if speechDictator.isListening {
+                if speechDictator.isListening || speechDictator.isFinalizingTail {
                     speechDictator.finishCurrentSegment { seg in
                         store.handleDictatedSegment(seg)
                     }
@@ -145,7 +161,11 @@ public struct AIDraftWorkspaceView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(store.model.segments.isEmpty && store.model.manualEditedPreview == nil)
+                .disabled(
+                    store.model.segments.isEmpty
+                        && store.model.manualEditedPreview == nil
+                        && store.draftInputBuffer.isEmpty
+                )
             }
 
             // 5 种角色标签
@@ -171,12 +191,26 @@ public struct AIDraftWorkspaceView: View {
                 }
             }
 
-            TextField("写下想法、点击键盘麦克风听写，或粘贴补充材料…", text: $store.draftInputBuffer, axis: .vertical)
-                .lineLimit(3...6)
-                .padding(10)
-                .background(SaydraTheme.canvasBackground, in: RoundedRectangle(cornerRadius: 10))
+            // A2：整框可点获焦的多行输入容器，避免仅点击第一行才响应焦点
+            ZStack(alignment: .topLeading) {
+                TextField("写下想法、点击键盘麦克风听写，或粘贴补充材料…", text: $store.draftInputBuffer, axis: .vertical)
+                    .lineLimit(3...6)
+                    .textFieldStyle(.plain)
+                    .focused($focusedField, equals: .segmentBuffer)
+                    .frame(maxWidth: .infinity, minHeight: 74, alignment: .topLeading)
+            }
+            .padding(10)
+            .background(SaydraTheme.canvasBackground, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(focusedField == .segmentBuffer ? SaydraTheme.primaryAccent : Color.clear, lineWidth: 1.5)
+            )
+            .contentShape(Rectangle())
+            .onTapGesture {
+                focusedField = .segmentBuffer
+            }
 
-            if speechDictator.isListening && !speechDictator.liveTranscript.isEmpty {
+            if (speechDictator.isListening || speechDictator.isFinalizingTail) && !speechDictator.liveTranscript.isEmpty {
                 Text("正在识别：\(speechDictator.liveTranscript)")
                     .font(.caption)
                     .foregroundStyle(SaydraTheme.primaryAccent)
@@ -204,7 +238,9 @@ public struct AIDraftWorkspaceView: View {
                     }
                 } label: {
                     Label(
-                        speechDictator.isListening ? "完成本段" : "说下一段",
+                        speechDictator.isListening
+                            ? "完成本段"
+                            : (speechDictator.isFinalizingTail ? "收尾中…" : "说下一段"),
                         systemImage: speechDictator.isListening ? "stop.circle.fill" : "mic"
                     )
                 }
@@ -295,6 +331,7 @@ public struct AIDraftWorkspaceView: View {
             ZStack(alignment: .topLeading) {
                 TextEditor(text: previewBinding)
                     .font(.body)
+                    .focused($focusedField, equals: .manualPreview)
                     .frame(minHeight: 220)
                     .padding(8)
                     .background(SaydraTheme.canvasBackground, in: RoundedRectangle(cornerRadius: 12))
@@ -385,8 +422,10 @@ public struct AIDraftWorkspaceView: View {
             .buttonStyle(.bordered)
             .disabled(outputText.isEmpty)
             .background(
-                AnchoredShareTriggerView(pendingItemsToShare: $pendingShareItems) { _ in
-                    store.toastMessage = "已打开分享面板，请在目标应用中确认并发送"
+                AnchoredShareTriggerView(pendingItemsToShare: $pendingShareItems) { completed in
+                    store.toastMessage = completed
+                        ? "已完成系统分享移交，请在目标应用中确认并发送"
+                        : "已取消分享，当前草稿与预览内容完整保留"
                 }
             )
 

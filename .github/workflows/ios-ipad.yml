@@ -3,8 +3,8 @@ name: Saydra Link iPadOS Build & IPA
 on:
   workflow_dispatch:
     inputs:
-      run_simulator_build:
-        description: '同时验证 iOS Simulator 目标编译'
+      run_simulator_tests:
+        description: '同时在 iPad Simulator 上执行 SaydraLinkTests 单元测试'
         type: boolean
         default: true
   push:
@@ -29,7 +29,7 @@ permissions:
 
 jobs:
   build-ipados:
-    name: Test SaydraLinkCore & Package iPadOS 0.7.0 IPA
+    name: Test SaydraLinkCore + iPad Simulator & Package iPadOS 0.7.0 IPA
     runs-on: macos-latest
     steps:
       - name: Checkout repository
@@ -60,13 +60,45 @@ jobs:
       - name: Build arm64 iPadOS IPA & run SaydraLinkCore tests
         run: bash ios/scripts/build-unsigned-ipa.sh
 
-      - name: Verify Simulator target & unit-test bundle compilation
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_simulator_build }}
+      - name: Run SaydraLinkTests on iPad Simulator (B19)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_simulator_tests }}
         run: |
-          xcodebuild build-for-testing \
+          set -euo pipefail
+          SIM_UDID=$(python3 - <<'PY'
+          import json, subprocess, sys
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "--json"]))
+          candidates = []
+          for runtime, devs in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              for d in devs:
+                  if not d.get("isAvailable"):
+                      continue
+                  name = d.get("name", "")
+                  if "iPad" in name:
+                      prio = 0 if "Pro" in name else (1 if "Air" in name else 2)
+                      candidates.append((prio, runtime, name, d["udid"]))
+          candidates.sort(key=lambda x: (x[0], x[1]), reverse=False)
+          if not candidates:
+              for runtime, devs in data.get("devices", {}).items():
+                  if "iOS" not in runtime:
+                      continue
+                  for d in devs:
+                      if d.get("isAvailable"):
+                          candidates.append((9, runtime, d.get("name", ""), d["udid"]))
+          if not candidates:
+              sys.exit("No available iOS/iPadOS simulator found")
+          picked = candidates[0]
+          print(f"Picked simulator: {picked[2]} ({picked[1]}) -> {picked[3]}", file=sys.stderr)
+          print(picked[3])
+          PY
+          )
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          xcodebuild test \
             -project ios/SaydraLink.xcodeproj \
             -scheme SaydraLink \
-            -destination "generic/platform=iOS Simulator" \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
             CODE_SIGNING_ALLOWED=NO
 
       - name: Upload iPadOS IPA artifact

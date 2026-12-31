@@ -107,7 +107,7 @@ final class SaydraLinkCoreTests: XCTestCase {
         let ackAction = guardState.handleServerEvent(
             .audioAck(sessionId: oldSid, purpose: "system_mic", status: "recording", sampleRate: 48_000, encoding: "pcm_s16le")
         )
-        XCTAssertEqual(ackAction, .startStreaming(sessionId: oldSid))
+        XCTAssertEqual(ackAction, .startStreaming(sessionId: oldSid, initialMuted: false))
         XCTAssertTrue(guardState.isOccupyingMicrophone)
 
         // 电脑切换到另一台设备，下发 primary_changed
@@ -214,5 +214,77 @@ final class SaydraLinkCoreTests: XCTestCase {
         XCTAssertFalse(entry.code.contains("secret_token_12345"))
         XCTAssertFalse(entry.code.contains("0123456789abcdef0123456789abcdef"))
         XCTAssertFalse(entry.code.contains("data:image/jpeg"))
+    }
+
+    // MARK: - 7. B01 静音态跨握手与 30s 自动恢复保持 + B09 严格 hello 校验
+
+    func testAudioSessionGuardPreservesInitialMutedAcrossHandshakeAndTerminate() {
+        var guardState = AudioSessionGuard()
+        let sid = "12345678-1111-2222-3333-abcdefabcdef"
+
+        guardState.beginSession(sessionId: sid, initialMuted: true)
+        XCTAssertTrue(guardState.isMuted)
+
+        let action = guardState.handleServerEvent(
+            .audioAck(sessionId: sid, purpose: "system_mic", status: "recording", sampleRate: 48_000, encoding: "pcm_s16le")
+        )
+        XCTAssertEqual(action, .startStreaming(sessionId: sid, initialMuted: true))
+        XCTAssertTrue(guardState.isMuted)
+
+        let terminated = guardState.terminateLocally()
+        XCTAssertEqual(terminated?.sessionId, sid)
+        XCTAssertEqual(terminated?.wasStreaming, true)
+        XCTAssertEqual(terminated?.wasMuted, true)
+    }
+
+    func testStrictServerHelloRejectsMissingOrInvalidFields() {
+        // 缺少 serverId
+        let missingServerId = InboundServerEvent.parse(
+            rawText: #"{"type":"hello","protocolVersion":1,"pcName":"PC"}"#,
+            strictHello: true
+        )
+        XCTAssertEqual(missingServerId, .helloInvalid(.missingOrEmptyServerId))
+
+        // 空 serverId
+        let emptyServerId = InboundServerEvent.parse(
+            rawText: #"{"type":"hello","serverId":"   ","protocolVersion":1}"#,
+            strictHello: true
+        )
+        XCTAssertEqual(emptyServerId, .helloInvalid(.missingOrEmptyServerId))
+
+        // 缺少 protocolVersion
+        let missingVersion = InboundServerEvent.parse(
+            rawText: #"{"type":"hello","serverId":"pc-01"}"#,
+            strictHello: true
+        )
+        XCTAssertEqual(missingVersion, .helloInvalid(.missingOrInvalidProtocolVersion))
+
+        // JSON 布尔 true 绝不能被 NSNumber 误当作 protocolVersion == 1
+        let boolVersion = InboundServerEvent.parse(
+            rawText: #"{"type":"hello","serverId":"pc-01","protocolVersion":true}"#,
+            strictHello: true
+        )
+        XCTAssertEqual(boolVersion, .helloInvalid(.missingOrInvalidProtocolVersion))
+
+        // 字符串版本拒绝
+        let stringVersion = InboundServerEvent.parse(
+            rawText: #"{"type":"hello","serverId":"pc-01","protocolVersion":"1"}"#,
+            strictHello: true
+        )
+        XCTAssertEqual(stringVersion, .helloInvalid(.missingOrInvalidProtocolVersion))
+
+        // 合法 hello 通过
+        let validHello = InboundServerEvent.parse(
+            rawText: #"{"type":"hello","serverId":"pc-01","pcName":"Study PC","protocolVersion":1,"virtualMicReady":true}"#,
+            strictHello: true
+        )
+        if case .hello(let state) = validHello {
+            XCTAssertEqual(state.serverId, "pc-01")
+            XCTAssertEqual(state.protocolVersion, 1)
+            XCTAssertEqual(state.pcName, "Study PC")
+            XCTAssertTrue(state.virtualMicReady)
+        } else {
+            XCTFail("期望解码出合法 hello，实际为 \(String(describing: validHello))")
+        }
     }
 }

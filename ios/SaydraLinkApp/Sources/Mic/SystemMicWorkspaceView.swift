@@ -144,6 +144,13 @@ public struct SystemMicWorkspaceView: View {
                         .font(.subheadline)
                 }
 
+            case .handshaking(let pcName, let endpoint):
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在与「\(pcName)」完成身份与能力握手（\(endpoint)）…")
+                        .font(.subheadline)
+                }
+
             case .connected(let pcName, let endpoint):
                 HStack(spacing: 8) {
                     Image(systemName: "checkmark.seal.fill")
