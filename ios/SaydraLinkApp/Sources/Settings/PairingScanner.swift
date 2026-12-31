@@ -3,6 +3,7 @@ import CoreImage
 import SwiftUI
 import UIKit
 import Vision
+import VisionKit
 public enum QRCodeImageDecoder {
     /// 仅在本地离线解码图片中的二维码文本（优先 Vision，回退 CoreImage `CIDetectorTypeQRCode`）。
     public static func decodeQRString(from image: UIImage) -> String? {
