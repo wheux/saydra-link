@@ -241,7 +241,7 @@ public final class SystemMicController: ObservableObject {
         pendingAction = action
         controlNotice = "等待电脑确认…"
         controlTimeout = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            try? await Task.sleep(nanoseconds: action.hasPrefix("daily.") ? 9_000_000_000 : 4_000_000_000)
             guard !Task.isCancelled, let self, self.pendingId == id else { return }
             self.pendingId = nil
             self.pendingAction = nil

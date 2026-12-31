@@ -9,13 +9,14 @@ struct VoiceStudyView: View {
     @AppStorage("study.single") private var single = true
     private var prefix: String { daily && single ? "single." : "" }
 
+    @GestureState private var heldMode = ""
     @State private var peek = ""
     @State private var answer = ""
     @State private var checked = false
     @State private var filter = 0
     @State private var showTools = false
     @Environment(\.scenePhase) private var scene
-    private var info: [String:String] { lan.studyInfo }
+    private var info: [String:String] { lan.phase.isConnected && lan.studyInfo["source"] == source ? lan.studyInfo : [:] }
     private var reasons: [String] { ["未分类","连读","弱读","生词","熟词生音","语速","发音","句子结构","句意理解"] }
     private var source: String { daily ? (single ? "single" : "daily") : "study" }
     private func refresh() {
@@ -65,6 +66,7 @@ struct VoiceStudyView: View {
             }
         }
         .onChange(of: info["cue"]) { _,_ in checked = false; answer = ""; peek = "" }
+        .onChange(of: heldMode) { _,value in peek = value; refresh() }
         .onChange(of: scene) { _,p in if p != .active { peek = ""; checked = false } }
         .onDisappear { peek = ""; checked = false; refresh() }
     }
@@ -124,8 +126,7 @@ struct VoiceStudyView: View {
         Text(label).frame(maxWidth:.infinity,minHeight:46)
             .background(.teal.opacity(peek == mode ? 0.24 : 0.08), in: RoundedRectangle(cornerRadius: 12))
             .gesture(DragGesture(minimumDistance:0)
-                .onChanged { _ in if peek != mode { peek = mode; refresh() } }
-                .onEnded { _ in peek = ""; refresh() })
+                .updating($heldMode) { _,value,_ in value = mode })
     }
     private var tools: some View {
         VStack(spacing: 10) {
@@ -141,6 +142,7 @@ struct VoiceStudyView: View {
                 remote(info["flow"] == "1" ? "停止流程" : "渐进精听","flow")
             }
             HStack { remote("设 A","markA"); remote("设 B","markB"); remote("清除区间","unmark") }
+            Text(info["stats"] ?? "").font(.footnote).foregroundStyle(.secondary)
             notebook
             DisclosureGroup("听写核对",isExpanded:$showTools) {
                 TextField("输入听到的英文",text:$answer,axis:.vertical)
@@ -149,6 +151,8 @@ struct VoiceStudyView: View {
                 if checked, let ref = info["answer"], !ref.isEmpty {
                     Text(clean(answer) == clean(ref) ? "正确" : "请对照原文").bold()
                     Text(ref).textSelection(.enabled)
+                } else if checked {
+                    Text("等待核对，请确认本句有独立英文字幕。").font(.footnote)
                 }
             }
             DisclosureGroup("回声跟读") {
@@ -173,12 +177,13 @@ struct VoiceStudyView: View {
                     ForEach(reasons.indices,id:\.self) { n in Text(reasons[n]).tag(n+1) }
                 }.onChange(of:filter) { _,value in mic.control("filter.\(value)") }
                 HStack { remote("到期复习","due"); remote("记住了","known"); remote("再练","again") }
-                Text(info["stats"] ?? "").font(.footnote)
+                Text(info["reason"] ?? "").font(.footnote)
             }
         }
     }
     private func clean(_ text:String) -> String {
-        text.lowercased().filter { $0.isLetter || $0.isNumber }
+        text.lowercased().filter { $0 != "'" && $0 != "’" }
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber }).joined(separator: " ")
     }
     private func remote(_ title: String, _ command: String, _ selected:Bool = false) -> some View {
         Button { mic.control(study && daily ? "daily." + command : command) } label: {

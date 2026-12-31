@@ -593,7 +593,7 @@ public final class LanConnectionManager: ObservableObject {
         guard generation == connectionGeneration else { return }
         if phase.isConnected, let state = try? JSONDecoder().decode([String:String].self,from:Data(rawText.utf8)),
            state["type"] == "study.state" {
-            if state["id"] == studyRequest { studyInfo = state; studyTime = Date() }
+            if state["id"] == studyRequest { studyInfo = state.merging(["source":studySource]) { _,new in new }; studyTime = Date() }
             return
         }
         if phase.isConnected, let ack = try? JSONDecoder().decode([String:String].self, from: Data(rawText.utf8)),
