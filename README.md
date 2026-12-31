@@ -1,50 +1,47 @@
-# Saydra Link (`v0.5.1`)
+# Saydra Link (`v0.6.0`)
 
-**Saydra Link** 是基于开源语音输入法 [PPory/saydra](https://github.com/PPory/saydra)（MIT License，基准版本 `v0.2.20` / commit `8f40677c22`）制作的独立改版，并配套原生 Android 客户端（Kotlin + Jetpack Compose）。
+**Saydra Link** 是基于开源语音输入法 [PPory/saydra](https://github.com/PPory/saydra)（MIT License，基准版本 `v0.2.20` / commit `8f40677c22`）制作的独立增强改版，并配套原生 Android 客户端（Kotlin + Jetpack Compose）。
 
-核心目标：让你戴着蓝牙耳机高质量听 Windows 电脑声音（A2DP，不切入蓝牙免提 HFP 模式），同时通过同一局域网在 Windows 与 Android 间实现**千问实时语音识别、鼠键自由自定义语音快捷键、学科语音输入、智能口语整理、电脑通用系统麦克风、万能剪贴板与文件双向互传**。
+核心目标：让你戴着蓝牙耳机高质量听 Windows 电脑声音（A2DP，不切入蓝牙免提 HFP 模式），同时通过局域网或 **USB 数据线有线直连** 在 Windows 与多台 Android 设备（手机 + 平板）间实现**多设备同时在线协同、48kHz 高清降噪电脑通用麦克风、拍题/截图数理化公式识别直传、千问实时语音识别、鼠键自由自定义语音快捷键、学科语音输入、智能口语整理、万能剪贴板与悬浮条拖拽文件快传**。
 
 ---
 
-## v0.5.1 新增与核心修复
+## v0.6.0 全新升级亮点
 
-1. **接入阿里云百炼千问实时语音识别 (`qwen3-asr-flash-realtime`)**
-   - 保留现有 `fun-asr-realtime` 与 `paraformer-realtime-v2`，新增官方 `qwen3-asr-flash-realtime`，采用可扩展多协议百炼识别目录。
-   - 严格按阿里云百炼官方 Realtime WebSocket 协议实现（`wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime`、`OpenAI-Beta: realtime=v1`、`session.update` + `corpus.text`、`input_audio_buffer.append`、`input_audio_buffer.commit` + `session.finish`），确保动态字幕修正、尾句完整不丢、去重防重贴。
-   - 复用现有百炼 API Key，保留已配置的润色模型（如 `qwen3.8-flash`），识别模型与润色模型完全解耦；支持学科与个人词典上下文增强、可选备用识别模型、一键连接耗时测试、3 秒实录语音测试与本地累计次数/时长统计。
-   - 全面兼容电脑本机麦克风、Android 手机作为 Saydra 麦克风、键盘快捷键、鼠标侧键与悬浮球；**电脑通用系统麦克风继续保持纯音频直通，绝不调用云端识别**。
-2. **彻底修复 Alt 全局快捷键失效与电脑⇄手机 10 态远程录音同步**
-   - 修复 `desktop/src/main/index.ts` 在手机麦克风模式下发 `remote.trigger(start)` 后误执行 `refuseStart()` 导致状态机立即复位的根因。
-   - 支持左 Alt、右 Alt、左右 Alt 同绑及多快捷键并行；建立电脑⇄手机 **10 态同步状态机**（空闲 / 请求启动 / 等待手机确认 / 正在录音 / 请求停止 / 正在识别 / 正在润色 / 已完成 / 已取消 / 异常）与独立 `triggerId` 会话隔离，正确处理快按快松、防重复启动、断网复位。
-   - Android 端收到远程触发后回传 `remote.ack`，在未连接、非听写模式、缺少录音权限或受 Android 后台/锁屏限制时于电脑端明确提示原因，**绝不静默失败，绝不自动回退蓝牙耳机麦克风**。
-   - 加固 Windows `WH_KEYBOARD_LL` 全局键盘钩子（休眠唤醒与锁屏解锁自动重建），并在设置页新增快捷键诊断面板与手动重初始化按钮。
-3. **新增鼠标侧键自定义语音快捷键 (`WH_MOUSE_LL`)**
-   - 原生支持 `鼠标侧键 1 (XButton1)`、`鼠标侧键 2 (XButton2)`、`鼠标中键` 及键鼠组合（无需安装 Logitech/Razer 等任何第三方鼠标驱动）。
-   - 支持同功能多快捷键并存，每条快捷键可独立配置 3 种触发模式（**按住说话** / **单击切换** / **智能混合** + 自定义长按判定时间默认 300ms）、8 种动作（语音输入 / 语音翻译 / 改写选中文字 / 粘贴上次转录 / 取消录音 / 开关 AI 润色 / 切换学科模式 / 通用麦静音）。
-   - 支持拦截或保留原始鼠标侧键功能（默认拦截，防止录音时浏览器意外后退/前进；禁用或退出后立即恢复），支持按应用白名单/黑名单控制、中文清晰键名显示、冲突检测、鼠标按键实时检测与「一键应用推荐预设」（右 Alt 智能混合 + 鼠标侧键 1 按住说话 + 鼠标侧键 2 单击免提 + Esc 取消，绝不强制覆盖用户原有配置）。
+1. **多设备同时在线协同（手机当麦 + 平板当学习副屏，彻底根治 `4001` 互踢死循环）**
+   - 服务端重构为按 `deviceId` 索引的多设备并发会话池，支持手机与 Android 平板同时保持 TLS 1.3 WSS 长连接在线。
+   - 支持在「设置 → 手机互联」中自由指定**主麦克风设备**，同时将万能剪贴板、词典同步、文件快传自动广播至所有在线设备；副设备断开绝不中断主设备正在进行的录音或通用麦克风推流。
+2. **新增 USB 有线直连模式（0 丢包、<2ms 延迟、破除校园网/企业 Wi-Fi AP 隔离）**
+   - 开启互联接收器时自动在 `127.0.0.1` 同端口启动伴生 TLS 1.3 回环监听（依然严格遵守绝不绑定 `0.0.0.0` 通配地址原则）。
+   - 支持在电脑端**一键建立 ADB USB 端口反向转发隧道**，手机端一键切换 `USB直连(127.0.0.1)`；同时智能优先识别手机**「USB 网络共享（RNDIS）」**与 **Tailscale / ZeroTier** 异地组网网卡。
+3. **电脑通用麦克风音质跃升（48kHz 高清宽频 + ADPCM 抗弱网编码 + 硬件 AEC/NS/AGC + 无爆音抖动缓冲）**
+   - Android 端支持一键开启 **48kHz 高清宽频（20ms 超低延迟帧）**、**IMA-ADPCM 4:1 自同步低带宽抗弱网编码**（每帧独立预测头，丢包不串帧），并完整兼容 `v0.5.3` 的 **0ms 零延迟并行听写分流**（自动执行 3-tap 抗混叠低通抽取至 16kHz 喂给 ASR，虚拟声卡侧保持 48kHz 无损直通）。
+   - Android 端集成原生硬件 **回声消除（`AcousticEchoCanceler`）**、**环境降噪（`NoiseSuppressor`）** 与 **自动增益（`AutomaticGainControl`）** 独立开关，电脑音箱外放时手机放桌面也不易产生啸叫与回声。
+   - 环形抖动缓冲器（`PcmJitterBuffer` 与 `vmic-sink.worklet`）新增**软高水位微幅线性插值追帧**（吸收双端晶振时钟漂移）与 **4ms 交叉淡化（Crossfade）削峰 + 短欠载平方衰减 PLC**，彻底消除高水位跳针爆音。
+4. **拍题 / 截图多模态 OCR + 高中数理化生 LaTeX 公式识别一键直传电脑**
+   - 电脑端主窗口新增 **「拍题识公式」** 专页（支持一键识别剪贴板截图、拖入/选择题目图片），Android 端互传页新增 **「拍照识题直传 / 相册选题目」** 卡片。
+   - 自动复用用户已配置的**阿里云百炼 API Key（`qwen-vl-plus`）**、**硅基流动（`Qwen2.5-VL`）**、**Groq Vision** 或自定义多模态服务（无需额外申请新密钥），精准提取题干、小题序号 `(1)(2)` 与数理化生公式（支持 `Markdown + LaTeX` / `纯 LaTeX` / `易读 Unicode` 三种格式，严守防幻觉不擅自解题准则），并经焦点校验直接输入电脑当前 AI 聊天框或笔记光标处。
+5. **桌面录音悬浮条（Floating Bar）文件拖拽快传**
+   - 直接将电脑上的任意文件拖拽到桌面悬浮条（Pill）上松手，即可秒速推送至所有在线手机/平板（基于 Electron 44 `webUtils.getPathForFile` 安全解析路径）。
+6. **底层安全与工程化自动化加固**
+   - 默认强制启用严格 **TLS 1.3**，补齐 Windows 防火墙放行命令中的 **`UDP 48766` 同身份发现端口规则**。
+   - 建立 `shared-rules/subject-rules.json` 单一权威源自动同步机制（Gradle `preBuild` 自动同步 + `npm run check:rules` SHA-256 校验），并新增 **GitHub Actions CI/CD 工作流**（`.github/workflows/ci.yml` 与 `release.yml`）自动执行全套测试、双端打包与 `android-update.json` SHA-256 清单生成。
+
+---
+
+## v0.5.1 ~ v0.5.3 关键特性（全部保留）
+
+- **通用麦与 Saydra 听写 0ms 完全并行（`v0.5.3`）**：当手机在通用麦模式持续推流（哪怕锁屏放在桌上）时，在电脑按下 `Alt` / `鼠标侧键` 即可零延迟并行分流音频进行语音听写与 AI 润色，全程不中断通用麦供音；平时不按听写键绝不调用云端识别或产生 API 费用。
+- **本地数据目录与接收目录自由迁移（`v0.5.2`）**：支持将设置、配对、词典、历史与剪贴板数据一键安全迁移至 D 盘等自定义目录并自动备份原目录。
+- **阿里云百炼千问实时语音识别（`qwen3-asr-flash-realtime`）、10 态远程录音同步状态机与 `WH_MOUSE_LL` 原生鼠标侧键自定义快捷键（`v0.5.1`）**。
 
 ---
 
 ## v0.5.0 核心特性（全部保留）
 
-1. **万能剪贴板（Windows ⇄ Android）**
-   - **双向同步与独立开关**：支持文字、图片/截图、链接双向互传，完整保留原有换行、空格、特殊符号与数学符号；支持「电脑 → 手机」「手机 → 电脑」两个方向独立开关及「自动 / 手动」模式；支持手动重发相同内容；防循环回推；**断线重连后绝不补发断线期间复制的内容**；不干扰语音自动粘贴。
-   - **独立剪贴板管理页（SQLite + 独立图片缓存）**：双端均基于本地 SQLite 历史库与独立图片文件缓存（绝不向 `SharedPreferences` 写大图片或全历史），支持关键词搜索、全部/文字/图片/链接/收藏 5 分类、收藏、置顶、单删与多选批量删除、一键复制、一键发另一设备、缩略图与大图预览、保存到本地、显示来源设备/时间/大小、智能去重、自定义容量与保存期限、清空历史严格保留收藏、缓存占用统计与清理。
-   - **Windows 快捷操作**：全局快捷键呼出面板（默认 `Ctrl+Alt+V`，严格避开 `Win+V` 冲突）与快发当前剪贴板（默认 `Ctrl+Alt+C`），支持 `↑`/`↓`/`Enter` 键盘选择粘贴、`Esc` 关闭、鼠标右键操作菜单。
-   - **Android 系统合规快捷入口**：诚实遵守 Android 10+ 后台剪贴板读取限制，不伪装静默后台读取、不要求 Root、不滥用无障碍权限；提供**快捷设置磁贴（Quick Settings Tile）**、**可选通知栏快捷发送与一键复制电脑最新入口**、**系统分享菜单**以及**默认关闭的轻悬浮窗**，以最少操作引导进入前台完成发送。
-   - **隐私与安全**：支持暂停同步（5 分钟 / 30 分钟 / 1 小时 / 手动恢复前）；本地启发式识别验证码、密码、银行卡号（Luhn 校验）、API Key、私钥并尊重系统敏感剪贴板标记（Windows 敏感格式与 Android 13+ `EXTRA_IS_SENSITIVE`）；支持应用黑名单（默认含常见密码管理器）；不上传第三方服务器、不在日志中记录完整剪贴板内容（同时明确提示敏感信息识别无法保证 100% 准确）。
-2. **学科语音输入模式与智能口语整理（面向高中学习与 AI 提问）**
-   - **6 学科 × 3 输出格式**：支持日常、数学、物理、化学、生物、智能识别 6 种模式与普通 Unicode、LaTeX、Markdown 数学公式 3 种输出格式；双端共享规则库 `shared-rules/subject-rules.json`，支持记住上次模式、设置默认模式与录音前快切。
-   - **学科覆盖**：数学（幂、负/分数指数、根号/三次根号、分数、百分数、绝对值、不等式、对数、几何、集合、希腊字母、上下标、导数等）、物理（牛顿定律、动能、力学/电学/磁学/热学/光学单位、科学计数法、Δt/v₀ 等）、化学（元素/常见化学式、离子电荷、气体沉淀符号、可逆号、mol/L、有机基团，强语境保护不机械替换中文讨论句，绝不擅自配平或补全方程式）、生物（DNA/RNA/mRNA/tRNA/rRNA/ATP/ADP/NADPH、基因型 AaBb、杂交/自交/测交、F₁/F₂、染色体倍体、分离比）。
-   - **三链路识别与整理架构（参考 Speakmore 架构与防幻觉策略）**：
-     - **模式 A（完全本地）**：本地 ASR → 本地学科规则 → 最终输出（纯离线，无需 API Key）；
-     - **模式 B（混合识别，默认推荐）**：本地 ASR → 本地学科规则 → 大模型智能纠错/润色，无网络/未配 API/超时自动无缝回退本地结果；
-     - **模式 C（多模态直出，可选）**：用户主动开启并确认知情音频发送至所选服务商后，由多模态模型一次完成识别与整理，失败自动回退本地。
-   - **Typeless 风格智能体验**：智能口语清理、语义去重（保护公式重复数字和变量）、主动口误修正（区分为主动改口 vs 正常否定/推理，不改学科观点）、智能断句与编号列表排版、7 档个人表达风格、按前台应用自动切换规则（ChatGPT/Codex/Antigravity/微信QQ/Word/Obsidian/数学软件+自定义，仅读必要进程名与标题，不截屏不读屏幕内容）、选中文字后语音编辑、中英专有名词纠错、可选防误触语音快捷指令、原文/本地/AI/最终四重对比预览与确认后输入模式。
-   - **多层热词与个人学科词典**：第一层 ASR 热词（按真实能力表启用，不支持模型明确标示限制不伪造）+ 第二层大模型按学科动态选词控 Token + 第三层本地确定性学科词典（支持适用学科/大小写/优先级/冲突检测/记住此次纠正/JSON 导入导出/双端同步/重置默认）。
-   - **适用范围严格隔离**：覆盖 Windows 本机听写、手机作为 Saydra 麦克风、手机传文字；**电脑通用系统麦克风继续保持纯音频传输，绝不经过语音识别、文字转换或 AI 处理**。
-3. **12 项底层稳定性与安全修复**
-   - Android 正式构建默认禁止静默回退 Debug 签名（兼容旧版原地覆盖须显式传 `-PallowDebugReleaseSigning=true`）；Android 更新缺少合法 64 位 SHA-256 拒绝下载安装；双向大文件断点续传（带原文件指纹匹配校验，防损坏与篡改）+ 独立文件大小与 SHA-256 完整性校验；排他原子命名防并发同名覆盖；进度更新节流且不频繁全量写盘；休眠唤醒与 Wi-Fi 切换自动刷新基线与重连；Android 锁屏通用麦带安全超时的 `PARTIAL_WAKE_LOCK` 与异常释放加固。
+1. **万能剪贴板（Windows ⇄ Android）**：基于本地 SQLite + 独立图片文件缓存，支持文字/图片/链接双向同步、5 分类检索、收藏置顶、全局呼出面板（`Ctrl+Alt+V`）、Android 快捷设置磁贴与系统分享、敏感内容启发式过滤（Luhn 银行卡/密码/验证码/API Key/系统敏感标记）与暂停同步。
+2. **学科语音输入模式与智能口语整理**：支持日常/数学/物理/化学/生物/智能 6 模式 × Unicode/LaTeX/Markdown 3 格式、三链路识别架构（纯本地 / 本地+大模型混合 / 多模态直出）、7 档表达风格、按前台应用自动切换规则与多层学科热词词典。
+3. **12 项底层稳定性与安全加固**：Android 正式构建禁止静默回退 Debug 签名、应用内更新强校验 64 位 SHA-256、双向大文件断点续传与原文件指纹匹配校验、排他原子防并发同名覆盖与锁屏 `PARTIAL_WAKE_LOCK` 超时保护。
 
 ---
 
@@ -52,10 +49,11 @@
 
 ```text
 saydra-link/
-├── desktop/            # Windows 端（Electron + TypeScript + Preact + sherpa-onnx SenseVoice）
-├── android/            # Android 端（Kotlin + Jetpack Compose + OkHttp4 + ZXing）
-├── shared-rules/       # Windows 与 Android 共享学科规则库（subject-rules.json）
-├── docs/               # 架构、配对使用说明与测试验收记录
+├── .github/workflows/  # GitHub Actions 双端自动化测试 (ci.yml) 与签名发版流水线 (release.yml)
+├── desktop/            # Windows 端（Electron 44 + TypeScript + Preact + sherpa-onnx SenseVoice）
+├── android/            # Android 端（Kotlin + Jetpack Compose + OkHttp4 + ZXing + 硬件音频 DSP）
+├── shared-rules/       # 双端单一权威学科规则库（subject-rules.json，构建自动同步至 Android assets）
+├── docs/               # 架构、配对使用说明与各版本测试验收记录
 ├── LICENSE             # MIT 许可证（完整保留原作者 PPory 版权声明）
 └── UPSTREAM.md         # 上游基准版本、参考开源项目致谢与改动说明
 ```
@@ -64,27 +62,29 @@ saydra-link/
 
 ## 从源码构建与测试
 
-### 1. 准备本地 SenseVoice 模型（Windows 离线识别）
+### 1. 准备本地 SenseVoice 模型（Windows 离线识别，可选）
 下载上游 [sherpa-onnx SenseVoice int8 模型](https://github.com/k2-fsa/sherpa-onnx/releases)（`sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09`），将 `model.int8.onnx` 与 `tokens.txt` 放入：
 
 ```text
 desktop/data/models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/
 ```
 
-### 2. 构建与测试 Windows 端（Node.js 22+ / 26+）
+### 2. 构建与测试桌面端（Node.js 22.15+ / 24+）
 
 ```bash
 cd desktop
 npm install
+npm run sync:rules
+npm run check:rules
 npm run typecheck
+npm run test:v060
 npm run test:v051
-npm run test:hotkey
-npm run test:bailian
 npm run test:v050
 npm run test:lan
+npm run test:hotkey
+npm run test:bailian
 npm run test:paste
 npm run test:db
-npm run bench:v050
 npm run dist
 ```
 
@@ -93,7 +93,7 @@ npm run dist
 ```bash
 cd android
 ./gradlew testDebugUnitTest
-# 使用正式 keystore.properties 构建：
+# 使用正式 keystore.properties 构建（preBuild 会自动同步 shared-rules/subject-rules.json）：
 ./gradlew assembleRelease
 # 仅在需要兼容老版本（v0.3.0~v0.4.x）开发签名原地覆盖安装时显式启用：
 ./gradlew -PallowDebugReleaseSigning=true assembleRelease
@@ -112,5 +112,5 @@ cd android
 ## 开源协议与致谢
 
 - 本项目基于 [PPory/saydra](https://github.com/PPory/saydra)（commit `8f40677c22` / `v0.2.20`）衍生开发，遵循 **MIT License**（详见 [LICENSE](./LICENSE) 与 [UPSTREAM.md](./UPSTREAM.md)），完整保留原作者版权与许可声明。
-- `v0.5.0` 语音识别三链路架构、防幻觉提示词隔离、多层热词能力矩阵与独立评测方法参考了开源项目 [zephyr4123/speakmore](https://github.com/zephyr4123/speakmore)（MIT License），仅学习其公开架构设计与开源实践，未嵌入或依赖任何私有云端服务。
+- 语音识别三链路架构、防幻觉提示词隔离、多层热词能力矩阵与独立评测方法参考了开源项目 [zephyr4123/speakmore](https://github.com/zephyr4123/speakmore)（MIT License），仅学习其公开架构设计与开源实践，未嵌入或依赖任何私有云端服务。
 - 无广告、无会员、无登录系统、不依赖 WO Mic。

@@ -46,4 +46,26 @@ class AudioFrameCodecTest {
         val fp = "a1b2c3d4e5f6070811223344556677889900aabbccddeeff0011223344556677"
         assertEquals("A1B2-C3D4", PinnedTlsFactory.shortCodeOf(fp))
     }
+
+    @Test
+    fun encode48kHzLowLatencyImaAdpcmAchieves4xCompression() {
+        val sid = UUID.fromString("abcdef01-2345-4678-9abc-def012345678")
+        val frameBytes = AudioFrameCodec.frameBytesFor(AudioFrameCodec.SAMPLE_RATE_HD, AudioFrameCodec.FRAME_MS_LOW_LATENCY)
+        assertEquals(1920, frameBytes) // 960 samples * 2 bytes
+
+        val pcm = ByteArray(frameBytes)
+        val bbIn = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until 960) {
+            val s = (kotlin.math.sin(i * 0.15) * 12000).toInt().toShort()
+            bbIn.putShort(s)
+        }
+
+        val packet = AudioFrameCodec.encodeFrame(sid, 7, pcm, frameBytes, useAdpcm = true)
+        // 24B header + 4B ADPCM state header + ceil(959 / 2) = 24 + 4 + 480 = 508 bytes (vs 1944 bytes raw)
+        assertEquals(24 + 4 + 480, packet.size)
+        val bbOut = ByteBuffer.wrap(packet).order(ByteOrder.BIG_ENDIAN)
+        assertEquals(0x534C.toShort(), bbOut.short)
+        assertEquals(1.toByte(), bbOut.get())
+        assertEquals(AudioFrameCodec.FLAG_IMA_ADPCM, bbOut.get())
+    }
 }

@@ -28,6 +28,7 @@ import com.saydralink.app.data.TransferRecord
 import com.saydralink.app.data.TransferStatus
 import com.saydralink.app.data.TransferStore
 import com.saydralink.app.network.AppUpdater
+import com.saydralink.app.network.AudioFrameCodec
 import com.saydralink.app.network.LanSessionClient
 import com.saydralink.app.network.NetworkMonitor
 import com.saydralink.app.network.PairClient
@@ -90,6 +91,15 @@ data class AppUiState(
     val sysMicMuted: Boolean = false,
     val sysMicLevel: Float = 0f,
     val sysMicBanner: String? = null,
+    val sysMicHd48k: Boolean = true,
+    val sysMicAdpcm: Boolean = true,
+    val sysMicAec: Boolean = true,
+    val sysMicNs: Boolean = true,
+    val sysMicAgc: Boolean = true,
+    // v0.6.0 拍题 / 选图识公式直传电脑
+    val ocrBusy: Boolean = false,
+    val lastOcrText: String = "",
+    val ocrBanner: String? = null,
     // 状态三C：模式三 · 传文字
     val textRefineMode: RefineMode = RefineMode.RAW, // 默认原样输出
     val draftText: String = "",
@@ -248,6 +258,11 @@ class AppController(context: Context) {
                 subjectMode = savedSubject,
                 formulaFormat = savedFormat,
                 subjectDictRules = savedDictRules,
+                sysMicHd48k = prefs.getBoolean("sys_mic_hd48k", true),
+                sysMicAdpcm = prefs.getBoolean("sys_mic_adpcm", true),
+                sysMicAec = prefs.getBoolean("sys_mic_aec", true),
+                sysMicNs = prefs.getBoolean("sys_mic_ns", true),
+                sysMicAgc = prefs.getBoolean("sys_mic_agc", true),
                 speechAvailable = speechAvail.available,
                 speechAvailabilityHint = if (speechAvail.available) "" else speechAvail.detail,
                 // 仅当真正未配对且无存储读取异常时才默认打开配对弹窗
@@ -667,6 +682,25 @@ class AppController(context: Context) {
         lan.connect(host, "manual_reconnect")
     }
 
+    /**
+     * v0.6.0 一键切换至 USB 有线直连（127.0.0.1:<port>，配合电脑端一键开启的 ADB 反向隧道，免 Wi-Fi 零丢包且突破校园网 AP 隔离）。
+     */
+    fun connectUsbWired() {
+        val existing = _state.value.pairedHost ?: return openPairingDialog()
+        if (_state.value.authState is PairedAuthState.ExplicitlyRevoked) {
+            openPairingDialog()
+            return
+        }
+        val usbHost = pairingStore.updateAddress("127.0.0.1", existing.port, existing.pcName, existing.serverId)
+            ?: existing.copy(
+                activeIp = "127.0.0.1",
+                ips = (listOf("127.0.0.1") + existing.ips).distinct()
+            )
+        logDiag("usb_direct_connect", "addr=127.0.0.1:${usbHost.port}")
+        _state.update { it.copy(authState = PairedAuthState.Authorized(usbHost)) }
+        lan.connect(usbHost, "usb_direct")
+    }
+
     fun searchSamePcOnLan() {
         val host = _state.value.pairedHost ?: return openPairingDialog()
         scope.launch {
@@ -937,6 +971,74 @@ class AppController(context: Context) {
 
     // ---------- 模式二：电脑通用麦克风（供游戏 / Discord / 会议 / 录音软件使用，绝不触发 Saydra 识别或粘贴） ----------
 
+    fun setSysMicOptions(
+        hd48k: Boolean = _state.value.sysMicHd48k,
+        adpcm: Boolean = _state.value.sysMicAdpcm,
+        aec: Boolean = _state.value.sysMicAec,
+        ns: Boolean = _state.value.sysMicNs,
+        agc: Boolean = _state.value.sysMicAgc
+    ) {
+        prefs.edit()
+            .putBoolean("sys_mic_hd48k", hd48k)
+            .putBoolean("sys_mic_adpcm", adpcm)
+            .putBoolean("sys_mic_aec", aec)
+            .putBoolean("sys_mic_ns", ns)
+            .putBoolean("sys_mic_agc", agc)
+            .apply()
+        _state.update {
+            it.copy(
+                sysMicHd48k = hd48k,
+                sysMicAdpcm = adpcm,
+                sysMicAec = aec,
+                sysMicNs = ns,
+                sysMicAgc = agc
+            )
+        }
+    }
+
+    fun recognizeStemPhotoToPc(uri: Uri) {
+        val host = _state.value.pairedHost
+        if (host == null) {
+            openPairingDialog()
+            return
+        }
+        val subject = _state.value.subjectMode.wireValue
+        val format = if (_state.value.formulaFormat == FormulaOutputFormat.UNICODE) "unicode" else "markdown"
+        scope.launch {
+            _state.update {
+                it.copy(
+                    ocrBusy = true,
+                    ocrBanner = "正在上传题目图片并提取数理化公式…"
+                )
+            }
+            val res = TransferHttpClient.recognizeStemOcrFromUri(
+                context = appContext,
+                host = host,
+                imageUri = uri,
+                subject = subject,
+                format = format,
+                delivery = "paste"
+            )
+            res.onSuccess { r ->
+                val actionDesc = if (r.deliveryStatus == "pasted") "已直接粘贴到电脑光标处" else "已复制到电脑剪贴板"
+                _state.update {
+                    it.copy(
+                        ocrBusy = false,
+                        lastOcrText = r.text,
+                        ocrBanner = "拍题识公式完成（$actionDesc · ${(r.elapsedMs / 100) / 10.0}s）"
+                    )
+                }
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(
+                        ocrBusy = false,
+                        ocrBanner = "拍题识别失败：${err.message ?: "请检查电脑连接与视觉模型密钥"}"
+                    )
+                }
+            }
+        }
+    }
+
     fun startSystemMic() {
         if (_state.value.mode != AppMode.SYSTEM_MIC) return
         if (_state.value.sysMicStreaming) return
@@ -945,11 +1047,25 @@ class AppController(context: Context) {
             return
         }
         clearMicPermissionHint()
+        val cur = _state.value
+        val sampleRate = if (cur.sysMicHd48k) AudioFrameCodec.SAMPLE_RATE_HD else AudioFrameCodec.SAMPLE_RATE
+        val frameMs = if (cur.sysMicHd48k) AudioFrameCodec.FRAME_MS_LOW_LATENCY else AudioFrameCodec.FRAME_MS
+        val useAdpcm = cur.sysMicAdpcm
         val sid = UUID.randomUUID()
         activeAudioSessionId = sid
         activeAudioPurpose = "system_mic"
 
-        if (!lan.sendAudioStart(sid, "system_mic")) {
+        if (!lan.sendAudioStart(
+                sessionId = sid,
+                purpose = "system_mic",
+                sampleRate = sampleRate,
+                frameMs = frameMs,
+                useAdpcm = useAdpcm,
+                enableAec = cur.sysMicAec,
+                enableNs = cur.sysMicNs,
+                enableAgc = cur.sysMicAgc
+            )
+        ) {
             activeAudioSessionId = null
             activeAudioPurpose = null
             _state.update { it.copy(sysMicBanner = "发送启动指令失败，连接可能已断开") }
@@ -959,16 +1075,24 @@ class AppController(context: Context) {
         val pcName = _state.value.pairedHost?.pcName ?: "Windows 电脑"
         SystemMicForegroundService.start(appContext, pcName)
 
-        val silenceFrame = ByteArray(1280)
+        val frameBytes = AudioFrameCodec.frameBytesFor(sampleRate, frameMs)
+        val silenceFrame = ByteArray(frameBytes)
         val started = recorder.start(
+            options = MicStreamRecorder.CaptureOptions(
+                sampleRate = sampleRate,
+                frameMs = frameMs,
+                enableAec = cur.sysMicAec,
+                enableNs = cur.sysMicNs,
+                enableAgc = cur.sysMicAgc
+            ),
             onFrame = { seq, pcmBytes, len, rms ->
                 if (activeAudioSessionId == sid && lan.isConnected()) {
                     val muted = _state.value.sysMicMuted
                     if (muted) {
-                        lan.sendAudioFrame(sid, seq, silenceFrame, len.coerceAtMost(silenceFrame.size))
+                        lan.sendAudioFrame(sid, seq, silenceFrame, len.coerceAtMost(silenceFrame.size), useAdpcm = useAdpcm)
                         _state.update { it.copy(sysMicLevel = 0f) }
                     } else {
-                        lan.sendAudioFrame(sid, seq, pcmBytes, len)
+                        lan.sendAudioFrame(sid, seq, pcmBytes, len, useAdpcm = useAdpcm)
                         _state.update { it.copy(sysMicLevel = (rms * 6f).coerceIn(0f, 1f)) }
                     }
                 }
@@ -988,11 +1112,11 @@ class AppController(context: Context) {
             return
         }
 
-        logDiag("sys_mic_start", "pc=$pcName")
+        logDiag("sys_mic_start", "pc=$pcName rate=$sampleRate adpcm=$useAdpcm aec=${cur.sysMicAec} ns=${cur.sysMicNs}")
         _state.update {
             it.copy(
                 sysMicStreaming = true,
-                sysMicBanner = "正在持续供音给其他 Windows 程序（可直接按电脑 Alt / 鼠标侧键并行触发听写，无需切换模式；锁屏可从通知栏停止）"
+                sysMicBanner = "正在以 ${sampleRate / 1000}kHz${if (useAdpcm) " ADPCM 低带宽抗抖动" else ""} 持续供音（可直接按电脑快捷键 0ms 并行听写；锁屏可从通知栏停止）"
             )
         }
     }

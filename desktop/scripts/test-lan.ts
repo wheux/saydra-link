@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import dgram from 'node:dgram'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import https from 'node:https'
 import type { TLSSocket } from 'node:tls'
 import { tmpdir } from 'node:os'
@@ -543,16 +543,25 @@ async function run() {
     }
     console.log('[12.7] AI 润色 Prompt（去口头禅/补标点/保留题号、数字、公式与否定词）校验通过')
 
-    // 12. 内存 WAV 封装校验 + 本地 SenseVoice 模型真实加载解码验证
+    // 12. 内存 WAV 封装校验 + 本地 SenseVoice 模型真实加载解码验证（CI 未放置离线模型二进制时优雅跳过算子推理）
     const wav = encodeWav16kMono(new Float32Array(1600))
     assert.equal(Buffer.from(wav).subarray(0, 4).toString('ascii'), 'RIFF')
     const modelsDir = join(process.cwd(), 'data', 'models')
-    const t0 = performance.now()
-    const recognizer = await loadSenseVoice(modelsDir)
-    const decoded = await recognizer.transcribe(new Float32Array(16000), 16000)
-    console.log(
-      `[13] 本机 SenseVoice 模型加载与解码校验通过（加载+解码耗时 ${Math.round(performance.now() - t0)}ms，静音输出=${JSON.stringify(decoded)}）`
+    const senseVoiceTokens = join(
+      modelsDir,
+      'sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09',
+      'tokens.txt'
     )
+    if (existsSync(senseVoiceTokens)) {
+      const t0 = performance.now()
+      const recognizer = await loadSenseVoice(modelsDir)
+      const decoded = await recognizer.transcribe(new Float32Array(16000), 16000)
+      console.log(
+        `[13] 本机 SenseVoice 模型加载与解码校验通过（加载+解码耗时 ${Math.round(performance.now() - t0)}ms，静音输出=${JSON.stringify(decoded)}）`
+      )
+    } else {
+      console.log('[13] 未检测到本地 SenseVoice 模型文件（CI/源码免模型环境），内存 WAV 封装校验通过并跳过离线推理')
+    }
 
     // 14. 二维码 DataURL 与 hub.html CSP 回归检查（确保 img-src 允许 data: 不会拦截二维码）
     const hubHtml = readFileSync(join(process.cwd(), 'src', 'renderer', 'hub.html'), 'utf8')

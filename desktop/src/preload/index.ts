@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron'
+import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { LiveText } from '../shared/live-text'
 import type {
   AnswerPayload,
@@ -22,12 +22,16 @@ import { IPC } from '../shared/types'
 import {
   CLIPBOARD_IPC,
   LAN_IPC,
+  OCR_IPC,
   SPEECH_IPC,
   TRANSFER_IPC,
   type ActivePairingSession,
   type LanStatus,
+  type OcrStemRequest,
+  type OcrStemResult,
   type TransferItem,
   type TransferState,
+  type UsbBridgeStatus,
   type VirtualAudioDeviceInfo
 } from '../shared/lan-types'
 import type { ModelHotwordCapability } from '../shared/hotwords'
@@ -85,6 +89,19 @@ const api = {
   onShowIdleBar: (cb: (show: boolean) => void) => on(IPC.showIdleBar, cb),
   sendLivePcm: (seq: number, pcm: Float32Array) => ipcRenderer.send(IPC.livePcm, seq, pcm),
   onLiveText: (cb: (text: LiveText) => void) => on(IPC.liveText, cb),
+  // Electron 32+/44 安全解析拖拽文件真实本地路径
+  resolveDroppedFilePaths: (files: File[]): string[] => {
+    const out: string[] = []
+    for (const f of Array.isArray(files) ? files : []) {
+      if (!f) continue
+      const p =
+        typeof webUtils?.getPathForFile === 'function'
+          ? webUtils.getPathForFile(f)
+          : ((f as unknown as { path?: string }).path ?? '')
+      if (p) out.push(p)
+    }
+    return out
+  },
   // answer card
   onCardShow: (cb: (payload: AnswerPayload) => void) => on(IPC.cardShow, cb),
   cardPayload: (): Promise<AnswerPayload | null> => ipcRenderer.invoke(IPC.cardPayload),
@@ -154,7 +171,7 @@ const api = {
   updateInstall: (): Promise<void> => ipcRenderer.invoke(HUB.updateInstall),
   dimTitleBar: (dim: boolean) => ipcRenderer.send(HUB.dimTitleBar, dim),
   onUpdateChanged: (cb: (s: UpdateState) => void) => on(HUB.updateChanged, cb),
-  // LAN 手机互联
+  // LAN & USB 手机互联（v0.6.0 支持多设备并发在线与 USB 有线直连）
   lanGetStatus: (): Promise<LanStatus> => ipcRenderer.invoke(LAN_IPC.getStatus),
   onLanStatus: (cb: (s: LanStatus) => void) => on(LAN_IPC.statusChanged, cb),
   lanSetEnabled: (enabled: boolean): Promise<LanStatus> => ipcRenderer.invoke(LAN_IPC.setEnabled, enabled),
@@ -163,20 +180,27 @@ const api = {
   lanCreatePairing: (): Promise<ActivePairingSession> => ipcRenderer.invoke(LAN_IPC.createPairing),
   lanCancelPairing: (): Promise<void> => ipcRenderer.invoke(LAN_IPC.cancelPairing),
   lanRevokeDevice: (deviceId: string): Promise<boolean> => ipcRenderer.invoke(LAN_IPC.revokeDevice, deviceId),
+  lanSetPrimaryDevice: (deviceId: string): Promise<LanStatus> =>
+    ipcRenderer.invoke(LAN_IPC.setPrimaryDevice, deviceId),
+  lanUsbRefresh: (): Promise<UsbBridgeStatus | null> => ipcRenderer.invoke(LAN_IPC.usbRefresh),
+  lanUsbEnableReverse: (serial?: string): Promise<UsbBridgeStatus | null> =>
+    ipcRenderer.invoke(LAN_IPC.usbEnableReverse, serial),
+  lanUsbDisableReverse: (): Promise<UsbBridgeStatus | null> => ipcRenderer.invoke(LAN_IPC.usbDisableReverse),
   onLanAudioLevel: (cb: (level: number) => void) => on(LAN_IPC.audioLevel, cb),
-  // 电脑通用麦克风（虚拟音频端点输出）
+  // 电脑通用麦克风（虚拟音频端点输出，支持 16k/24k/48kHz 宽频）
   vmicSetSink: (deviceId: string, label: string): Promise<LanStatus> =>
     ipcRenderer.invoke(LAN_IPC.vmicSetSink, deviceId, label),
   vmicSetMuted: (muted: boolean): Promise<LanStatus> => ipcRenderer.invoke(LAN_IPC.vmicSetMuted, muted),
   vmicOpenSoundSettings: (): Promise<void> => ipcRenderer.invoke(LAN_IPC.vmicOpenSoundSettings),
-  onVmicStart: (cb: (payload: { sinkDeviceId: string; muted: boolean }) => void) => on(LAN_IPC.vmicStart, cb),
+  onVmicStart: (cb: (payload: { sinkDeviceId: string; muted: boolean; sampleRate?: number }) => void) =>
+    on(LAN_IPC.vmicStart, cb),
   onVmicPcm: (cb: (pcm: Float32Array) => void) => on(LAN_IPC.vmicPcm, cb),
   onVmicStop: (cb: () => void) => on(LAN_IPC.vmicStop, cb),
   onVmicMuted: (cb: (muted: boolean) => void) => on(LAN_IPC.vmicSetMuted, cb),
   sendVmicStats: (stats: { bufferMs: number; underruns: number; overruns: number; error?: string }) =>
     ipcRenderer.send(LAN_IPC.vmicStats, stats),
   sendVmicDevices: (devices: VirtualAudioDeviceInfo[]) => ipcRenderer.send(LAN_IPC.vmicDevicesReport, devices),
-  // 剪贴板与文件双向互传
+  // 剪贴板与文件双向互传 + 悬浮条拖拽快传
   transferGetState: (): Promise<TransferState | null> => ipcRenderer.invoke(TRANSFER_IPC.getState),
   onTransferState: (cb: (s: TransferState) => void) => on(TRANSFER_IPC.stateChanged, cb),
   transferSetClipboardSync: (enabled: boolean): Promise<TransferState | null> =>
@@ -184,6 +208,8 @@ const api = {
   transferSendText: (text: string): Promise<TransferItem> => ipcRenderer.invoke(TRANSFER_IPC.sendText, text),
   transferSendFiles: (filePaths: string[]): Promise<TransferItem[]> =>
     ipcRenderer.invoke(TRANSFER_IPC.sendFiles, filePaths),
+  transferDropSendFiles: (filePaths: string[]): Promise<{ ok: boolean; count: number; message: string }> =>
+    ipcRenderer.invoke(TRANSFER_IPC.dropSendFiles, filePaths),
   transferPickAndSendFiles: (): Promise<TransferItem[]> => ipcRenderer.invoke(TRANSFER_IPC.pickAndSendFiles),
   transferRetryItem: (id: string): Promise<TransferItem> => ipcRenderer.invoke(TRANSFER_IPC.retryItem, id),
   transferDeleteItem: (id: string): Promise<boolean> => ipcRenderer.invoke(TRANSFER_IPC.deleteItem, id),
@@ -245,7 +271,16 @@ const api = {
   speechListHotwordCapabilities: (): Promise<ModelHotwordCapability[]> =>
     ipcRenderer.invoke(SPEECH_IPC.listHotwordCapabilities),
   speechExportDictJson: (): Promise<Result> => ipcRenderer.invoke(SPEECH_IPC.exportDictJson),
-  speechImportDictJson: (): Promise<Result> => ipcRenderer.invoke(SPEECH_IPC.importDictJson)
+  speechImportDictJson: (): Promise<Result> => ipcRenderer.invoke(SPEECH_IPC.importDictJson),
+  // v0.6.0 拍题 / 截图 OCR + 数理化 LaTeX 公式识别直传
+  ocrRecognize: (req: OcrStemRequest): Promise<OcrStemResult> => ipcRenderer.invoke(OCR_IPC.recognize, req),
+  ocrPickAndRecognize: (opts?: {
+    subject?: SubjectMode
+    format?: FormulaOutputFormat
+    delivery?: 'paste' | 'clipboard' | 'preview_only'
+  }): Promise<OcrStemResult | null> => ipcRenderer.invoke(OCR_IPC.pickAndRecognize, opts),
+  ocrGetLastResult: (): Promise<OcrStemResult | null> => ipcRenderer.invoke(OCR_IPC.getLastResult),
+  onOcrResultChanged: (cb: (res: OcrStemResult | null) => void) => on(OCR_IPC.resultChanged, cb)
 }
 
 export type ReaApi = typeof api

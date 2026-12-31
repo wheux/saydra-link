@@ -1,18 +1,25 @@
 // 电脑通用麦克风（虚拟音频线播放端）AudioWorklet 处理器：
-// 运行在独立高优先级音频线程中，接收 16 kHz Float32 PCM，通过环形抖动缓冲低延迟输出并支持毫秒级清空静音。
-// 注：AudioWorkletProcessor / registerProcessor / sampleRate 声明复用自同目录 pcm-tap.worklet.ts。
+// - 支持 16kHz / 24kHz / 48kHz 宽频 AudioContext
+// - 软高水位（130ms）微幅线性插值追帧吸收双端时钟漂移
+// - 硬高水位（180ms）执行 4ms 交叉淡化（Crossfade）消除跳针爆音
+// - 短暂网络抖动欠载执行平滑平方衰减 PLC，停止/flush 毫秒级清零静音
 export {}
 
 const CAPACITY_MS = 400
-const PREBUFFER_MS = 60
+const PREBUFFER_MS = 55
+const SOFT_HIGH_MS = 130
 const MAX_LATENCY_MS = 180
 const TRIM_TARGET_MS = 80
+const CROSSFADE_MS = 4
 
 class VmicSinkProcessor extends AudioWorkletProcessor {
+  private readonly rate: number
   private readonly capacity: number
   private readonly prebufferSamples: number
+  private readonly softHighSamples: number
   private readonly maxLatencySamples: number
   private readonly trimTargetSamples: number
+  private readonly crossfadeSamples: number
   private readonly ring: Float32Array
 
   private readIdx = 0
@@ -27,12 +34,14 @@ class VmicSinkProcessor extends AudioWorkletProcessor {
 
   constructor() {
     super()
-    const rate = typeof sampleRate === 'number' && sampleRate > 0 ? sampleRate : 16_000
-    const msToSamples = (ms: number) => Math.max(1, Math.round((ms * rate) / 1000))
+    this.rate = typeof sampleRate === 'number' && sampleRate > 0 ? sampleRate : 16_000
+    const msToSamples = (ms: number) => Math.max(1, Math.round((ms * this.rate) / 1000))
     this.capacity = msToSamples(CAPACITY_MS)
     this.prebufferSamples = msToSamples(PREBUFFER_MS)
+    this.softHighSamples = msToSamples(SOFT_HIGH_MS)
     this.maxLatencySamples = msToSamples(MAX_LATENCY_MS)
     this.trimTargetSamples = msToSamples(TRIM_TARGET_MS)
+    this.crossfadeSamples = msToSamples(CROSSFADE_MS)
     this.ring = new Float32Array(this.capacity)
 
     this.port.onmessage = (e: MessageEvent<Float32Array | { cmd: string; muted?: boolean }>) => {
@@ -68,7 +77,16 @@ class VmicSinkProcessor extends AudioWorkletProcessor {
     }
     if (this.count > this.maxLatencySamples) {
       const drop = this.count - this.trimTargetSamples
-      this.readIdx = (this.readIdx + drop) % this.capacity
+      const oldReadIdx = this.readIdx
+      const newReadIdx = (this.readIdx + drop) % this.capacity
+      const xfade = Math.min(this.crossfadeSamples, this.trimTargetSamples, drop)
+      for (let k = 0; k < xfade; k++) {
+        const alpha = (k + 1) / (xfade + 1)
+        const oldS = this.ring[(oldReadIdx + k) % this.capacity]
+        const newPos = (newReadIdx + k) % this.capacity
+        this.ring[newPos] = oldS * (1 - alpha) + this.ring[newPos] * alpha
+      }
+      this.readIdx = newReadIdx
       this.count -= drop
       this.overruns++
     }
@@ -97,14 +115,30 @@ class VmicSinkProcessor extends AudioWorkletProcessor {
         this.underruns++
         this.primed = false
       }
-      if (this.lastSample !== 0) {
-        const fadeLen = Math.min(n, 32)
-        for (let i = 0; i < fadeLen; i++) ch0[i] = this.lastSample * (1 - (i + 1) / fadeLen)
+      if (this.lastSample !== 0 && !this.muted) {
+        const fadeLen = Math.min(n, Math.max(32, this.crossfadeSamples))
+        for (let i = 0; i < fadeLen; i++) {
+          const decay = 1 - (i + 1) / fadeLen
+          ch0[i] = this.lastSample * decay * decay
+        }
         for (let i = fadeLen; i < n; i++) ch0[i] = 0
         this.lastSample = 0
       } else {
         ch0.fill(0)
+        this.lastSample = 0
       }
+    } else if (this.count > this.softHighSamples && this.count >= n + 1 && n >= 16) {
+      for (let i = 0; i < n; i++) {
+        const pos = (i * n) / (n - 1)
+        const idx0 = Math.min(n - 1, Math.floor(pos))
+        const frac = pos - idx0
+        const s0 = this.ring[(this.readIdx + idx0) % this.capacity]
+        const s1 = this.ring[(this.readIdx + idx0 + 1) % this.capacity]
+        ch0[i] = this.muted ? 0 : s0 + (s1 - s0) * frac
+      }
+      this.readIdx = (this.readIdx + n + 1) % this.capacity
+      this.count -= n + 1
+      this.lastSample = ch0[n - 1]
     } else {
       const avail = Math.min(n, this.count)
       for (let i = 0; i < avail; i++) {
@@ -118,25 +152,26 @@ class VmicSinkProcessor extends AudioWorkletProcessor {
         this.underruns++
         this.primed = false
         const remain = n - avail
-        const fadeLen = Math.min(remain, 32)
-        for (let i = 0; i < fadeLen; i++) ch0[avail + i] = this.lastSample * (1 - (i + 1) / fadeLen)
+        const fadeLen = Math.min(remain, Math.max(32, this.crossfadeSamples))
+        for (let i = 0; i < fadeLen; i++) {
+          const decay = 1 - (i + 1) / fadeLen
+          ch0[avail + i] = this.lastSample * decay * decay
+        }
         for (let i = avail + fadeLen; i < n; i++) ch0[i] = 0
         this.lastSample = 0
       }
     }
 
-    // 复制单声道信号到所有输出声道（兼容双声道虚拟音频线）
     for (let c = 1; c < out.length; c++) {
       out[c].set(ch0)
     }
 
     this.statsCounter += n
-    const rate = typeof sampleRate === 'number' && sampleRate > 0 ? sampleRate : 16_000
-    if (this.statsCounter >= rate / 4) {
+    if (this.statsCounter >= this.rate / 4) {
       this.statsCounter = 0
       this.port.postMessage({
         type: 'stats',
-        bufferMs: Math.round((this.count / rate) * 1000),
+        bufferMs: Math.round((this.count / this.rate) * 1000),
         underruns: this.underruns,
         overruns: this.overruns
       })

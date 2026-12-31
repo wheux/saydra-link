@@ -9,6 +9,7 @@ import { Dictionary } from './pages/Dictionary'
 import { History } from './pages/History'
 import { Home } from './pages/Home'
 import { Clipboard } from './pages/Clipboard'
+import { OcrStem } from './pages/OcrStem'
 import { Transfer } from './pages/Transfer'
 import { PermissionsModal } from './Permissions'
 import { hasUpdate, SettingsModal, type SettingsPage } from './settings/SettingsModal'
@@ -19,6 +20,7 @@ import './hub.css'
 
 const NAV: { key: HubPage; label: string; icon: IconName }[] = [
   { key: 'home', label: '首页', icon: 'home' },
+  { key: 'ocr', label: '拍题识公式', icon: 'sparkle' },
   { key: 'clipboard', label: '万能剪贴板', icon: 'clipboard' },
   { key: 'transfer', label: '文件互传', icon: 'swap' },
   { key: 'history', label: '历史记录', icon: 'history' },
@@ -50,7 +52,8 @@ function App() {
     settings: 0,
     transfer: 0,
     clipboard: 0,
-    speech: 0
+    speech: 0,
+    ocr: 0
   })
 
   const [update, setUpdate] = useState<UpdateState>({ kind: 'idle' })
@@ -142,6 +145,7 @@ function App() {
       </aside>
       <main class="content">
         {page === 'home' && <Home version={versions.history + versions.settings} />}
+        {page === 'ocr' && <OcrStem version={versions.ocr + versions.settings} onOpenModels={() => setSettings('models')} />}
         {page === 'clipboard' && <Clipboard version={versions.clipboard + versions.settings} />}
         {page === 'transfer' && <Transfer version={versions.transfer + versions.settings} onOpenSettings={() => setSettings('settings')} />}
         {page === 'history' && <History version={versions.history + versions.settings} />}

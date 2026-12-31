@@ -1,4 +1,4 @@
-// 局域网安全互联服务端：HTTPS (TLS 1.3 配对接口) + WSS (双模式复用长连接)
+// 局域网与 USB 有线安全互联服务端：HTTPS (TLS 1.3 配对/互传/拍题 OCR 接口) + WSS (多设备并发长连接池)
 // 无 Electron 强依赖（通过构造参数注入 dataDir / codec / callbacks），便于全链路自动化测试。
 import { createReadStream } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -6,31 +6,37 @@ import { createServer, type Server as HttpsServer } from 'node:https'
 import { hostname, networkInterfaces } from 'node:os'
 import { join } from 'node:path'
 import type { Duplex } from 'node:stream'
+import type { SecureVersion } from 'node:tls'
 import { WebSocket, WebSocketServer } from 'ws'
 import {
+  DEFAULT_LAN_DISCOVERY_PORT,
   DEFAULT_LAN_PORT,
   type ActivePairingSession,
   type AudioPurpose,
+  type ConnectionTransport,
   type LanActivitySource,
   type LanLastActivity,
   type LanNetworkInterface,
   type LanStatus,
+  type OcrStemRequest,
+  type OcrStemResult,
   type PhoneMode,
   type TransferItem,
   type TransferKind,
   type TransferSource,
   type TransferState,
+  type UsbBridgeStatus,
   type VirtualMicState
 } from '../../shared/lan-types'
 import { loadOrCreateServerCert, type SecretCodec, type ServerCertBundle } from './certs'
 import { LanDiscoveryResponder } from './discovery'
 import { PairingManager, type StoredPairedDevice } from './pairing'
 import { PhoneAudioSessionManager, type FinishedPhoneAudio } from './phone-source'
-import { TransferStore } from './transfer-store'
 import {
   decodeAudioFrame,
   IdempotencyCache,
   PROTOCOL_VERSION,
+  SUPPORTED_SAMPLE_RATES,
   TARGET_CHANNELS,
   TARGET_FRAME_MS,
   TARGET_SAMPLE_RATE,
@@ -39,15 +45,19 @@ import {
   type AudioResultPayload,
   type AudioStartMsg,
   type ClientControlMsg,
+  type OcrRecognizeMsg,
   type TextAckPayload,
   type TextSendMsg,
   type TransferProgressMsg,
   type TransferTextMsg
 } from './protocol'
+import { TransferStore } from './transfer-store'
+import { UsbAdbBridgeManager } from './usb-adb'
 
 const HEARTBEAT_INTERVAL_MS = 10_000
 const HEARTBEAT_TIMEOUT_MS = 25_000
 const MAX_HTTP_BODY_BYTES = 16 * 1024
+const MAX_OCR_HTTP_BODY_BYTES = 12 * 1024 * 1024
 const PORT_SCAN_RANGE = 30
 
 export interface LanServerCallbacks {
@@ -60,6 +70,7 @@ export interface LanServerCallbacks {
     virtualMicInputLabel?: string
     refineReady?: boolean
     refineModelLabel?: string
+    ocrReady?: boolean
   }
   getVirtualMicState?: () => VirtualMicState
   onAudioStart: (
@@ -67,11 +78,18 @@ export interface LanServerCallbacks {
     purpose: AudioPurpose,
     device: StoredPairedDevice
   ) => Promise<{ ok: true } | { ok: false; error: string }>
-  onAudioPcm: (sessionId: string, purpose: AudioPurpose, samples: Float32Array, rms: number) => void
+  onAudioPcm: (
+    sessionId: string,
+    purpose: AudioPurpose,
+    samples: Float32Array,
+    rms: number,
+    sampleRate: number
+  ) => void
   onAudioEnd: (finished: FinishedPhoneAudio, device: StoredPairedDevice) => Promise<AudioResultPayload>
   onAudioCancel: (sessionId: string, purpose: AudioPurpose, reason: string) => void
   onAudioAbortDisconnect: (sessionId: string, purpose: AudioPurpose) => void
   onTextSend: (msg: TextSendMsg, device: StoredPairedDevice) => Promise<TextAckPayload>
+  onOcrRecognize?: (req: OcrStemRequest, device: StoredPairedDevice) => Promise<OcrStemResult>
   onStatusChanged?: (status: LanStatus) => void
   onAudioLevel?: (level: number) => void
   onTransferStateChanged?: (state: TransferState) => void
@@ -89,18 +107,33 @@ export interface LanServerOptions {
   preferredPort?: number
   discoveryPort?: number // 局域网 UDP 同身份发现端口（默认 48766，传 0 可禁用或使用随机端口）
   enableDiscovery?: boolean // 默认 true（单测中若无需 UDP 广播可显式关闭）
+  enableLoopbackCompanion?: boolean // 默认 true：绑定局域网网卡时自动在 127.0.0.1 同端口开启伴生回环监听以支持 USB 有线直连
+  tlsMinVersion?: SecureVersion // 默认 'TLSv1.3'
   host?: string // 具体的单一本地 IPv4 绑定地址（严禁 0.0.0.0 通配）；未指定时自动选取首选私有网卡
   codec?: SecretCodec
   pairingTtlMs?: number
   callbacks: LanServerCallbacks
 }
 
+interface ClientSession {
+  ws: WebSocket
+  device: StoredPairedDevice
+  mode: PhoneMode
+  transport: ConnectionTransport
+  lastPongAt: number
+  connectedAt: number
+}
+
+const USB_TETHER_IFACE_RE = /(RNDIS|Remote NDIS|USB Ethernet|USB LAN|Android.*Ethernet|Apple Mobile Device Ethernet)/i
+const OVERLAY_VPN_IFACE_RE = /(Tailscale|ZeroTier|WireGuard)/i
 const VIRTUAL_IFACE_RE =
-  /(vEthernet|WSL|Hyper-V|Docker|VirtualBox|VMware|Tailscale|ZeroTier|Loopback|Npcap|Bluetooth|TAP|TUN)/i
+  /(vEthernet|WSL|Hyper-V|Docker|VirtualBox|VMware|Loopback|Npcap|Bluetooth|TAP|TUN)/i
 
 /**
  * 枚举本机可用于绑定的 IPv4 网络接口（不包含 0.0.0.0 通配）。
- * 优先列出真实 Wi-Fi / 以太网私有网段接口，末尾附带 127.0.0.1 供本机回环调试。
+ * - 优先推荐 USB 有线共享网络（RNDIS）与真实 Wi-Fi / 以太网私有网段接口；
+ * - 友好识别 Tailscale / ZeroTier 异地组网网卡（解决校园网 AP 隔离）；
+ * - 末尾附带 127.0.0.1 供 USB ADB 有线隧道与本机回环调试。
  */
 export function listLanNetworkInterfaces(): LanNetworkInterface[] {
   const ifaces = networkInterfaces()
@@ -116,21 +149,31 @@ export function listLanNetworkInterfaces(): LanNetworkInterface[] {
       seenIp.add(addr.address)
 
       const isLoopback = addr.internal || addr.address === '127.0.0.1'
-      const isVirtual = !isLoopback && VIRTUAL_IFACE_RE.test(name)
+      const isUsbTethering = !isLoopback && USB_TETHER_IFACE_RE.test(name)
+      const isOverlayVpn = !isLoopback && !isUsbTethering && OVERLAY_VPN_IFACE_RE.test(name)
+      const isVirtual = !isLoopback && !isUsbTethering && !isOverlayVpn && VIRTUAL_IFACE_RE.test(name)
+
       let score = 0
       if (isLoopback) score -= 100
-      if (isVirtual) score -= 50
+      if (isUsbTethering) score += 40
+      else if (isOverlayVpn) score += 5
+      else if (isVirtual) score -= 50
+
       if (/(wi-?fi|wlan|无线)/i.test(name)) score += 30
-      else if (/(ethernet|以太网|eth)/i.test(name)) score += 20
+      else if (/(ethernet|以太网|eth)/i.test(name) && !isVirtual) score += 20
+
       if (addr.address.startsWith('192.168.')) score += 15
       else if (addr.address.startsWith('10.')) score += 10
       else if (/^172\.(1[6-9]|2\d|3[01])\./.test(addr.address)) score += 5
+      else if (addr.address.startsWith('100.')) score += 4 // Tailscale CGNAT 段
 
       scored.push({
-        name: isLoopback ? `${name} (本机回环)` : name,
+        name: isLoopback ? `${name} (USB ADB / 本机回环)` : name,
         ip: addr.address,
         isVirtual,
         isLoopback,
+        isUsbTethering,
+        isOverlayVpn,
         recommended: false,
         score
       })
@@ -138,16 +181,17 @@ export function listLanNetworkInterfaces(): LanNetworkInterface[] {
   }
 
   scored.sort((a, b) => b.score - a.score)
-  const firstNonLoopback = scored.find((x) => !x.isLoopback && !x.isVirtual) ?? scored.find((x) => !x.isLoopback)
-  if (firstNonLoopback) firstNonLoopback.recommended = true
+  const firstBest =
+    scored.find((x) => !x.isLoopback && !x.isVirtual) ?? scored.find((x) => !x.isLoopback)
+  if (firstBest) firstBest.recommended = true
 
   if (!seenIp.has('127.0.0.1')) {
     scored.push({
-      name: 'Loopback (本机回环)',
+      name: 'Loopback (USB ADB / 本机回环)',
       ip: '127.0.0.1',
       isVirtual: false,
       isLoopback: true,
-      recommended: !firstNonLoopback,
+      recommended: !firstBest,
       score: -100
     })
   }
@@ -170,13 +214,13 @@ export function isWildcardHost(host: string): boolean {
   return !h || h === '0.0.0.0' || h === '::' || h === '*'
 }
 
-function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+function readJsonBody(req: IncomingMessage, maxBytes = MAX_HTTP_BODY_BYTES): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []
     let total = 0
     req.on('data', (chunk: Buffer) => {
       total += chunk.length
-      if (total > MAX_HTTP_BODY_BYTES) {
+      if (total > maxBytes) {
         req.destroy()
         reject(new Error('请求体过大'))
         return
@@ -209,7 +253,10 @@ export class LanBridgeServer {
   private readonly cert: ServerCertBundle
   private readonly pairing: PairingManager
   private readonly transfers: TransferStore
+  private readonly usbBridge = new UsbAdbBridgeManager()
   private readonly discovery: LanDiscoveryResponder | null
+  private readonly discoveryPort: number
+  private readonly tlsMinVersion: SecureVersion
   private readonly audioSessions = new PhoneAudioSessionManager()
   private readonly audioResults = new IdempotencyCache<AudioResultPayload>(200)
   private readonly audioProcessing = new Map<string, Promise<AudioResultPayload>>()
@@ -217,17 +264,18 @@ export class LanBridgeServer {
   private readonly textProcessing = new Map<string, Promise<TextAckPayload>>()
 
   private httpsServer: HttpsServer | null = null
+  private loopbackServer: HttpsServer | null = null
   private wss: WebSocketServer | null = null
   private port = DEFAULT_LAN_PORT
   private bindAddress = ''
   private running = false
+  private loopbackListening = false
   private lastError: string | undefined
 
-  private activeWs: WebSocket | null = null
-  private activeDevice: StoredPairedDevice | null = null
-  private activeMode: PhoneMode = 'mic'
+  // v0.6.0 多设备并发连接池（按 deviceId 索引，彻底消除多设备 4001 无限互踢风暴）
+  private readonly clients = new Map<string, ClientSession>()
+  private preferredPrimaryDeviceId: string | null = null
   private activeSource: LanActivitySource = 'idle'
-  private lastPongAt = 0
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null
   private phoneAudioLevel = 0
   private lastLevelEmitAt = 0
@@ -244,12 +292,14 @@ export class LanBridgeServer {
       onStateChanged: (st) => this.opts.callbacks.onTransferStateChanged?.(st)
     })
     this.port = opts.preferredPort ?? DEFAULT_LAN_PORT
+    this.discoveryPort = opts.discoveryPort ?? DEFAULT_LAN_DISCOVERY_PORT
+    this.tlsMinVersion = opts.tlsMinVersion ?? 'TLSv1.3'
     this.bindAddress = this.resolveBindAddress(opts.host)
     this.discovery =
       opts.enableDiscovery === false
         ? null
         : new LanDiscoveryResponder({
-            port: opts.discoveryPort,
+            port: this.discoveryPort,
             getIdentity: () => ({
               running: this.running,
               serverId: this.cert.serverId,
@@ -285,6 +335,10 @@ export class LanBridgeServer {
     return this.running
   }
 
+  get isLoopbackListening(): boolean {
+    return this.running && (this.bindAddress === '127.0.0.1' || this.loopbackListening)
+  }
+
   get certFingerprint(): string {
     return this.cert.fingerprint
   }
@@ -293,12 +347,71 @@ export class LanBridgeServer {
     return this.cert.shortCode
   }
 
+  private openClientSessions(): ClientSession[] {
+    return [...this.clients.values()].filter((c) => c.ws.readyState === WebSocket.OPEN)
+  }
+
+  /**
+   * 解析当前主音频控制设备：
+   * 1. 当前正在录音的设备优先；
+   * 2. 用户显式指定且当前在线的 preferredPrimaryDeviceId；
+   * 3. 当前处于 mic / system_mic 模式的在线设备；
+   * 4. 第一台在线设备。
+   */
+  private resolvePrimarySession(): ClientSession | null {
+    const open = this.openClientSessions()
+    if (!open.length) return null
+    const recDevId = this.audioSessions.currentDeviceId
+    if (recDevId) {
+      const rec = open.find((c) => c.device.id === recDevId)
+      if (rec) return rec
+    }
+    if (this.preferredPrimaryDeviceId) {
+      const pref = open.find((c) => c.device.id === this.preferredPrimaryDeviceId)
+      if (pref) return pref
+    }
+    return (
+      open.find((c) => c.mode === 'mic' || c.mode === 'system_mic') ??
+      open[0] ??
+      null
+    )
+  }
+
+  get primaryDeviceId(): string | null {
+    return this.resolvePrimarySession()?.device.id ?? null
+  }
+
+  setPrimaryDevice(deviceId: string): LanStatus {
+    const trimmed = String(deviceId ?? '').trim()
+    if (trimmed && this.pairing.hasDevice(trimmed)) {
+      this.preferredPrimaryDeviceId = trimmed
+      this.emitStatus()
+    }
+    return this.getStatus()
+  }
+
   get isPhoneConnected(): boolean {
-    return Boolean(this.activeWs && this.activeWs.readyState === WebSocket.OPEN && this.activeDevice)
+    return this.openClientSessions().length > 0
+  }
+
+  get connectedDeviceCount(): number {
+    return this.openClientSessions().length
   }
 
   get isPhoneRecording(): boolean {
     return this.audioSessions.isRecording
+  }
+
+  get activeAudioSampleRate(): number {
+    return this.audioSessions.currentSampleRate
+  }
+
+  get activeAudioEncoding() {
+    return this.audioSessions.currentEncoding
+  }
+
+  get activeAudioDsp() {
+    return this.audioSessions.currentDsp
   }
 
   get hasActiveTransfers(): boolean {
@@ -335,81 +448,145 @@ export class LanBridgeServer {
     this.transfers.clearHistory()
   }
 
-  /**
-   * 电脑 → 手机发送文字（剪贴板同步或手动发送）；仅发送给当前已连接且已配对设备。
-   */
-  sendTransferTextToPhone(text: string, source: TransferSource = 'clipboard'): TransferItem {
-    if (!this.isPhoneConnected || !this.activeDevice || !this.activeWs) {
-      throw new Error('当前没有已连接的已配对手机，请先保持手机在线')
+  // ---------- USB 有线直连（ADB Reverse 隧道管理） ----------
+
+  async refreshUsbBridge(): Promise<UsbBridgeStatus> {
+    const st = await this.usbBridge.refresh(this.isLoopbackListening, this.port)
+    this.emitStatus()
+    return st
+  }
+
+  async enableUsbAdbReverse(serial?: string): Promise<UsbBridgeStatus> {
+    const st = await this.usbBridge.enableReverse(this.isLoopbackListening, this.port, serial)
+    this.emitStatus()
+    return st
+  }
+
+  async disableUsbAdbReverse(): Promise<UsbBridgeStatus> {
+    const st = await this.usbBridge.disableReverse(this.isLoopbackListening, this.port)
+    this.emitStatus()
+    return st
+  }
+
+  private targetSessionsForTransfer(targetDeviceId?: string): ClientSession[] {
+    const open = this.openClientSessions()
+    if (targetDeviceId) {
+      return open.filter((c) => c.device.id === targetDeviceId)
     }
+    return open
+  }
+
+  /**
+   * 电脑 → 手机发送文字（广播至全部在线已配对设备，或发往指定设备）。
+   */
+  sendTransferTextToPhone(
+    text: string,
+    source: TransferSource = 'clipboard',
+    targetDeviceId?: string
+  ): TransferItem {
+    const targets = this.targetSessionsForTransfer(targetDeviceId)
+    if (!targets.length) {
+      throw new Error('当前没有已连接的已配对手机/平板，请先保持设备在线')
+    }
+    const primary = targets[0]
+    const label = targets.length > 1 ? `${primary.device.name} 等 ${targets.length} 台设备` : primary.device.name
     const item = this.transfers.createPcTextItem({
       text,
       source,
-      deviceId: this.activeDevice.id,
-      deviceName: this.activeDevice.name
+      deviceId: primary.device.id,
+      deviceName: label
     })
-    this.pushTransferOfferToWs(this.activeWs, item)
+    for (const s of targets) {
+      this.pushTransferOfferToWs(s.ws, item)
+    }
     return item
   }
 
   /**
-   * 电脑 → 手机发送剪贴板截图（PNG 原图存入 outgoing 供手机流式下载，WSS 附带轻缩略图秒开）。
+   * 电脑 → 手机发送剪贴板截图（支持多台在线设备同步接收）。
    */
-  sendTransferClipboardImageToPhone(pngBuffer: Buffer, previewDataUrl?: string): TransferItem {
-    if (!this.isPhoneConnected || !this.activeDevice || !this.activeWs) {
-      throw new Error('当前没有已连接的已配对手机，请先保持手机在线')
+  sendTransferClipboardImageToPhone(
+    pngBuffer: Buffer,
+    previewDataUrl?: string,
+    targetDeviceId?: string
+  ): TransferItem {
+    const targets = this.targetSessionsForTransfer(targetDeviceId)
+    if (!targets.length) {
+      throw new Error('当前没有已连接的已配对手机/平板，请先保持设备在线')
     }
+    const primary = targets[0]
+    const label = targets.length > 1 ? `${primary.device.name} 等 ${targets.length} 台设备` : primary.device.name
     const item = this.transfers.createPcClipboardImageItem({
       pngBuffer,
       previewDataUrl,
-      deviceId: this.activeDevice.id,
-      deviceName: this.activeDevice.name
+      deviceId: primary.device.id,
+      deviceName: label
     })
-    this.pushTransferOfferToWs(this.activeWs, item)
+    for (const s of targets) {
+      this.pushTransferOfferToWs(s.ws, item)
+    }
     return item
   }
 
   /**
-   * 电脑 → 手机发送本地文件（图片 / PDF / ZIP / 任意文件）；只发给已配对的在线设备。
+   * 电脑 → 手机发送本地文件（支持悬浮条拖拽快传 drag_drop 与多设备并发分发）。
    */
-  sendTransferFileToPhone(filePath: string, previewDataUrl?: string): TransferItem {
-    if (!this.isPhoneConnected || !this.activeDevice || !this.activeWs) {
-      throw new Error('当前没有已连接的已配对手机，请先保持手机在线')
+  sendTransferFileToPhone(
+    filePath: string,
+    previewDataUrl?: string,
+    source: TransferSource = 'manual',
+    targetDeviceId?: string
+  ): TransferItem {
+    const targets = this.targetSessionsForTransfer(targetDeviceId)
+    if (!targets.length) {
+      throw new Error('当前没有已连接的已配对手机/平板，请先保持设备在线')
     }
+    const primary = targets[0]
+    const label = targets.length > 1 ? `${primary.device.name} 等 ${targets.length} 台设备` : primary.device.name
     const item = this.transfers.createPcFileItem({
       filePath,
       previewDataUrl,
-      deviceId: this.activeDevice.id,
-      deviceName: this.activeDevice.name,
-      source: 'manual'
+      deviceId: primary.device.id,
+      deviceName: label,
+      source
     })
-    this.pushTransferOfferToWs(this.activeWs, item)
+    for (const s of targets) {
+      this.pushTransferOfferToWs(s.ws, item)
+    }
     return item
   }
 
   /**
-   * 重试一条电脑 → 手机的发送任务（失败或断线后可一键重发，复用原文件不重新选择）。
+   * 重试一条电脑 → 手机的发送任务。
    */
   retryTransferItem(id: string): TransferItem {
-    if (!this.isPhoneConnected || !this.activeDevice || !this.activeWs) {
-      throw new Error('当前没有已连接的已配对手机，请先保持手机在线')
+    const targets = this.targetSessionsForTransfer()
+    if (!targets.length) {
+      throw new Error('当前没有已连接的已配对手机/平板，请先保持设备在线')
     }
-    const item = this.transfers.prepareRetryPcItem(id, this.activeDevice.id, this.activeDevice.name)
+    const primary = targets[0]
+    const item = this.transfers.prepareRetryPcItem(id, primary.device.id, primary.device.name)
     if (!item) throw new Error('找不到对应的电脑端发送任务')
-    this.pushTransferOfferToWs(this.activeWs, item)
+    for (const s of targets) {
+      this.pushTransferOfferToWs(s.ws, item)
+    }
     return item
   }
 
   /**
-   * 主动向已连接手机推送个人学科词典，实现双端词典同步。
+   * 主动向所有已连接设备推送个人学科词典，实现多设备词典同步。
    */
   pushDictRulesToPhone(rules: import('../../shared/speech-engine').SubjectDictRule[]): boolean {
-    if (!this.activeWs || this.activeWs.readyState !== WebSocket.OPEN) return false
-    this.sendJson(this.activeWs, {
+    const open = this.openClientSessions()
+    if (!open.length) return false
+    const payload = {
       type: 'dict.sync',
       rules,
       updatedAt: Date.now()
-    })
+    }
+    for (const s of open) {
+      this.sendJson(s.ws, payload)
+    }
     return true
   }
 
@@ -487,6 +664,11 @@ export class LanBridgeServer {
         this.port = bound
         this.running = true
         this.lastError = undefined
+        if (host !== '127.0.0.1' && this.opts.enableLoopbackCompanion !== false) {
+          this.loopbackListening = await this.tryStartLoopbackCompanion(bound)
+        } else {
+          this.loopbackListening = host === '127.0.0.1'
+        }
         await this.discovery?.start()
         this.emitStatus()
         return bound
@@ -502,17 +684,18 @@ export class LanBridgeServer {
 
   private listenOn(host: string, port: number): Promise<number> {
     return new Promise((resolve, reject) => {
+      const transport: ConnectionTransport = host === '127.0.0.1' ? 'usb' : 'lan'
       const server = createServer(
         {
           cert: this.cert.certPem,
           key: this.cert.keyPem,
-          minVersion: 'TLSv1.2'
+          minVersion: this.tlsMinVersion
         },
         (req, res) => void this.handleHttp(req, res)
       )
 
-      const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 })
-      server.on('upgrade', (req, socket, head) => this.handleUpgrade(req, socket, head, wss))
+      const wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 })
+      server.on('upgrade', (req, socket, head) => this.handleUpgrade(req, socket, head, wss, transport))
 
       const onErr = (err: Error) => {
         server.close()
@@ -531,22 +714,58 @@ export class LanBridgeServer {
     })
   }
 
+  /**
+   * 伴生 USB 回环监听（127.0.0.1:<port>）：
+   * 当主监听在 Wi-Fi/以太网 IP 时，同步在 127.0.0.1 监听同一端口，允许手机通过 USB 数据线（adb reverse）直连，
+   * 依然严格遵守绝不绑定 0.0.0.0 通配地址的安全原则。
+   */
+  private tryStartLoopbackCompanion(port: number): Promise<boolean> {
+    return new Promise((resolve) => {
+      const wss = this.wss
+      if (!wss) return resolve(false)
+      const companion = createServer(
+        {
+          cert: this.cert.certPem,
+          key: this.cert.keyPem,
+          minVersion: this.tlsMinVersion
+        },
+        (req, res) => void this.handleHttp(req, res)
+      )
+      companion.on('upgrade', (req, socket, head) => this.handleUpgrade(req, socket, head, wss, 'usb'))
+      companion.once('error', () => {
+        try {
+          companion.close()
+        } catch {}
+        resolve(false)
+      })
+      companion.listen(port, '127.0.0.1', () => {
+        this.loopbackServer = companion
+        resolve(true)
+      })
+    })
+  }
+
   async stop(): Promise<void> {
     this.stopHeartbeat()
     this.pairing.cancelSession()
     this.running = false
+    this.loopbackListening = false
     await this.discovery?.stop()
     if (this.audioSessions.isRecording) {
       const aborted = this.audioSessions.abort()
       if (aborted) this.opts.callbacks.onAudioAbortDisconnect(aborted.sessionId, aborted.purpose)
     }
-    if (this.activeWs) {
+    for (const session of this.clients.values()) {
       try {
-        this.activeWs.close(1001, 'SERVER_STOPPING')
+        session.ws.close(1001, 'SERVER_STOPPING')
       } catch {}
-      this.activeWs = null
-      this.activeDevice = null
     }
+    this.clients.clear()
+    await new Promise<void>((resolve) => {
+      if (!this.loopbackServer) return resolve()
+      this.loopbackServer.close(() => resolve())
+      this.loopbackServer = null
+    })
     await new Promise<void>((resolve) => {
       if (!this.wss) return resolve()
       this.wss.close(() => resolve())
@@ -566,9 +785,13 @@ export class LanBridgeServer {
     if (!this.running) {
       throw new Error('局域网接收器当前已停止，请先开启接收器并选择监听网卡后再生成配对码')
     }
+    const ips = [this.bindAddress]
+    if (this.isLoopbackListening && !ips.includes('127.0.0.1')) {
+      ips.push('127.0.0.1')
+    }
     return this.pairing.createSession({
       serverId: this.cert.serverId,
-      ips: [this.bindAddress],
+      ips,
       port: this.port,
       certFingerprint: this.cert.fingerprint,
       certShortCode: this.cert.shortCode,
@@ -582,40 +805,58 @@ export class LanBridgeServer {
 
   revokeDevice(deviceId: string): boolean {
     const removed = this.pairing.revoke(deviceId)
-    if (this.activeDevice?.id === deviceId && this.activeWs) {
-      const ws = this.activeWs
-      this.cleanupSocket(ws, true)
+    const activeSession = this.clients.get(deviceId)
+    if (activeSession) {
+      this.cleanupSocket(deviceId, activeSession.ws, false)
       try {
-        ws.close(4003, 'DEVICE_REVOKED')
+        activeSession.ws.close(4003, 'DEVICE_REVOKED')
       } catch {}
+    }
+    if (this.preferredPrimaryDeviceId === deviceId) {
+      this.preferredPrimaryDeviceId = null
     }
     if (removed) this.emitStatus()
     return removed
   }
 
-  /**
-   * 主动向已连接手机发送电脑端状态更新（如切换麦克风、更改静音开关或 ASR 引擎时）。
-   */
-  pushHelloState(): void {
-    if (!this.activeWs || this.activeWs.readyState !== WebSocket.OPEN) return
+  private buildHelloPayload() {
     const state = this.opts.callbacks.getHelloState()
-    this.sendJson(this.activeWs, {
+    return {
       type: 'hello',
       serverId: this.cert.serverId,
       pcName: hostname(),
       protocolVersion: PROTOCOL_VERSION,
+      multiDeviceSupported: true,
+      usbDirectSupported: this.isLoopbackListening,
+      ocrSupported: Boolean(this.opts.callbacks.onOcrRecognize),
+      supportedSampleRates: [...SUPPORTED_SAMPLE_RATES],
+      supportedEncodings: ['pcm_s16le', 'ima_adpcm'],
       transferSupported: true,
       clipboardSyncEnabled: this.transfers.isClipboardSyncEnabled,
       ...state
-    })
+    }
   }
 
   /**
-   * 将实时字幕同步回传给手机端展示。
+   * 主动向所有在线手机/平板广播电脑端状态更新。
+   */
+  pushHelloState(): void {
+    const open = this.openClientSessions()
+    if (!open.length) return
+    const payload = this.buildHelloPayload()
+    for (const s of open) {
+      this.sendJson(s.ws, payload)
+    }
+  }
+
+  /**
+   * 将实时字幕同步回传给当前正在录音的手机端（或主设备）展示。
    */
   sendPartialCaption(sessionId: string, settled: string, tail: string): void {
-    if (!this.activeWs || this.activeWs.readyState !== WebSocket.OPEN) return
-    this.sendJson(this.activeWs, {
+    const recDevId = this.audioSessions.currentDeviceId
+    const target = (recDevId ? this.clients.get(recDevId) : null) ?? this.resolvePrimarySession()
+    if (!target || target.ws.readyState !== WebSocket.OPEN) return
+    this.sendJson(target.ws, {
       type: 'caption.partial',
       sessionId,
       settled,
@@ -624,11 +865,12 @@ export class LanBridgeServer {
   }
 
   /**
-   * 电脑端快捷键 / 鼠标侧键遥控手机开始、停止或取消录音（携带独立 triggerId 实现 10 态同步与旧会话隔离）。
+   * 电脑端快捷键 / 鼠标侧键遥控主麦克风手机开始、停止或取消录音。
    */
   sendRemoteTrigger(action: 'start' | 'stop' | 'cancel', triggerId?: string, reason?: string): boolean {
-    if (!this.activeWs || this.activeWs.readyState !== WebSocket.OPEN) return false
-    this.sendJson(this.activeWs, {
+    const target = this.resolvePrimarySession()
+    if (!target || target.ws.readyState !== WebSocket.OPEN) return false
+    this.sendJson(target.ws, {
       type: 'remote.trigger',
       action,
       triggerId: triggerId ?? '',
@@ -640,8 +882,22 @@ export class LanBridgeServer {
   getStatus(): LanStatus {
     const interfaces = listLanNetworkInterfaces()
     const matched = interfaces.find((x) => x.ip === this.bindAddress)
-    const devices = this.pairing.listPublic(this.activeDevice?.id ?? null, this.activeMode)
-    const connectedDevice = devices.find((d) => d.connected) ?? null
+    const primary = this.resolvePrimarySession()
+    const connMap = new Map<string, { mode?: PhoneMode; isPrimary?: boolean; transport?: ConnectionTransport }>()
+    for (const [devId, sess] of this.clients) {
+      if (sess.ws.readyState === WebSocket.OPEN) {
+        connMap.set(devId, {
+          mode: sess.mode,
+          isPrimary: primary?.device.id === devId,
+          transport: sess.transport
+        })
+      }
+    }
+    const devices = this.pairing.listPublic(connMap)
+    const connectedDevices = devices.filter((d) => d.connected)
+    const connectedDevice =
+      connectedDevices.find((d) => d.isPrimary) ?? connectedDevices[0] ?? null
+
     const virtualMic: VirtualMicState = this.opts.callbacks.getVirtualMicState?.() ?? {
       sinkDeviceId: '',
       sinkLabel: '',
@@ -653,29 +909,50 @@ export class LanBridgeServer {
       underruns: 0,
       overruns: 0
     }
+    const ips = this.running
+      ? this.isLoopbackListening && this.bindAddress !== '127.0.0.1'
+        ? [this.bindAddress, '127.0.0.1']
+        : [this.bindAddress]
+      : []
+
+    const fwRules = [
+      `netsh advfirewall firewall add rule name="Saydra Link LAN (TCP)" dir=in action=allow protocol=TCP localport=${this.port} profile=private`
+    ]
+    if (this.discovery && this.discoveryPort > 0) {
+      fwRules.push(
+        `netsh advfirewall firewall add rule name="Saydra Link Discovery (UDP)" dir=in action=allow protocol=UDP localport=${this.discoveryPort} profile=private`
+      )
+    }
+
     return {
       serverId: this.cert.serverId,
       enabled: this.running,
       running: this.running,
+      tlsVersion: this.tlsMinVersion,
       port: this.port,
+      discoveryPort: this.discovery ? this.discoveryPort : undefined,
       bindAddress: this.bindAddress,
       bindInterfaceName: matched?.name ?? this.bindAddress,
+      loopbackListening: this.isLoopbackListening,
       interfaces,
-      ips: this.running ? [this.bindAddress] : [],
+      ips,
       certFingerprint: this.cert.fingerprint,
       certShortCode: this.cert.shortCode,
+      primaryDeviceId: primary?.device.id ?? null,
       connectedDevice,
+      connectedDevices,
       devices,
       activeSource: this.activeSource,
       phoneAudioLevel: this.phoneAudioLevel,
       virtualMic,
+      usb: this.usbBridge.getSnapshot(this.isLoopbackListening, this.port),
       lastActivity: this.lastActivity,
-      firewallCommand: `netsh advfirewall firewall add rule name="Saydra Link LAN" dir=in action=allow protocol=TCP localport=${this.port} profile=private`,
+      firewallCommand: fwRules.join(' && '),
       error: this.lastError
     }
   }
 
-  // ---------- HTTP 路由（配对、证书核对与已配对设备流式文件互传） ----------
+  // ---------- HTTP 路由（配对、证书核对、已配对设备流式文件互传与拍题 OCR） ----------
 
   private authenticateHttpRequest(
     req: IncomingMessage,
@@ -703,7 +980,8 @@ export class LanBridgeServer {
         pcName: hostname(),
         certFingerprint: this.cert.fingerprint,
         certShortCode: this.cert.shortCode,
-        protocolVersion: PROTOCOL_VERSION
+        protocolVersion: PROTOCOL_VERSION,
+        tlsVersion: this.tlsMinVersion
       })
     }
 
@@ -724,15 +1002,63 @@ export class LanBridgeServer {
           pcName: hostname(),
           protocolVersion: PROTOCOL_VERSION,
           certFingerprint: this.cert.fingerprint,
+          usbDirectSupported: this.isLoopbackListening,
           audioFormat: {
             encoding: 'pcm_s16le',
+            supportedEncodings: ['pcm_s16le', 'ima_adpcm'],
             sampleRate: TARGET_SAMPLE_RATE,
+            supportedSampleRates: [...SUPPORTED_SAMPLE_RATES],
             channels: TARGET_CHANNELS,
             frameMs: TARGET_FRAME_MS
           }
         })
       } catch (err) {
         return writeJson(res, 400, { error: err instanceof Error ? err.message : '请求解析失败' })
+      }
+    }
+
+    // 手机 → 电脑拍题 / 截图 OCR + 理科公式识别直传接口
+    if (req.method === 'POST' && url === '/api/v1/ocr/recognize') {
+      const device = this.authenticateHttpRequest(req, res)
+      if (!device) return
+      if (!this.opts.callbacks.onOcrRecognize) {
+        return writeJson(res, 501, { ok: false, error: '当前电脑端未启用拍题公式识别模块' })
+      }
+      try {
+        const body = await readJsonBody(req, MAX_OCR_HTTP_BODY_BYTES)
+        this.activeSource = 'phone-ocr'
+        this.emitStatus()
+        const result = await this.opts.callbacks.onOcrRecognize(
+          {
+            imageDataUrl: typeof body.imageDataUrl === 'string' ? body.imageDataUrl : undefined,
+            subject: typeof body.subject === 'string' ? (body.subject as any) : undefined,
+            format: typeof body.format === 'string' ? (body.format as any) : undefined,
+            delivery: typeof body.delivery === 'string' ? (body.delivery as any) : 'paste',
+            customPromptHint: typeof body.customPromptHint === 'string' ? body.customPromptHint : undefined,
+            sourceDeviceName: device.name
+          },
+          device
+        )
+        this.activeSource = 'idle'
+        this.lastActivity = {
+          kind: 'phone-ocr',
+          at: Date.now(),
+          preview: result.ok ? result.text.replace(/\s+/g, ' ').slice(0, 60) : (result.error ?? '识别失败').slice(0, 60),
+          status: !result.ok
+            ? 'error'
+            : result.deliveryStatus === 'pasted'
+              ? 'pasted'
+              : 'manual_copy'
+        }
+        this.emitStatus()
+        return writeJson(res, result.ok ? 200 : 422, result)
+      } catch (err) {
+        this.activeSource = 'idle'
+        this.emitStatus()
+        return writeJson(res, 400, {
+          ok: false,
+          error: err instanceof Error ? err.message : '拍题识别请求解析失败'
+        })
       }
     }
 
@@ -771,7 +1097,13 @@ export class LanBridgeServer {
         kindHeader === 'image' ? 'image' : kindHeader === 'file' ? 'file' : undefined
       const sourceHeader = String(req.headers['x-transfer-source'] ?? '').trim()
       const source: TransferSource =
-        sourceHeader === 'share' ? 'share' : sourceHeader === 'clipboard' ? 'clipboard' : 'manual'
+        sourceHeader === 'share'
+          ? 'share'
+          : sourceHeader === 'clipboard'
+            ? 'clipboard'
+            : sourceHeader === 'ocr'
+              ? 'ocr'
+              : 'manual'
 
       try {
         const { item, duplicate, sha256 } = await this.transfers.receiveUploadStream({
@@ -821,7 +1153,6 @@ export class LanBridgeServer {
         return writeJson(res, 404, { error: '文件不存在或已失效' })
       }
 
-      // 校验可选原文件指纹头：如果客户端带了 X-Expected-Fingerprint 且与当前文件不符，返回 409 拒绝脏断点续传
       const expectedFp = String(req.headers['x-expected-fingerprint'] ?? '').trim()
       if (expectedFp && expectedFp !== found.fingerprint) {
         return writeJson(res, 409, {
@@ -912,9 +1243,15 @@ export class LanBridgeServer {
     writeJson(res, 404, { error: 'Not Found' })
   }
 
-  // ---------- WSS 升级鉴权与会话管理 ----------
+  // ---------- WSS 升级鉴权与多设备并发会话池管理 ----------
 
-  private handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, wss: WebSocketServer): void {
+  private handleUpgrade(
+    req: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+    wss: WebSocketServer,
+    transport: ConnectionTransport
+  ): void {
     const url = req.url?.split('?')[0] ?? '/'
     if (url !== '/ws/v1') {
       socket.write('HTTP/1.1 404 Not Found\r\n\r\n')
@@ -927,7 +1264,6 @@ export class LanBridgeServer {
     const deviceId = String(req.headers['x-device-id'] ?? '').trim()
     const authRes = this.pairing.authenticateDetailed(deviceId, token)
     if (!authRes.ok) {
-      // 明确区分「电脑主动撤销（403 + X-Saydra-Auth-Reason: revoked）」与「普通 401（如未知设备/凭据失配）」
       const statusLine = authRes.reason === 'revoked' ? '403 Forbidden' : '401 Unauthorized'
       socket.write(
         `HTTP/1.1 ${statusLine}\r\n` +
@@ -940,52 +1276,68 @@ export class LanBridgeServer {
     }
 
     wss.handleUpgrade(req, socket, head, (ws) => {
-      this.attachClient(ws, authRes.device)
+      this.attachClient(ws, authRes.device, transport)
     })
   }
 
-  private attachClient(ws: WebSocket, device: StoredPairedDevice): void {
-    // 同一时间仅保持一个活跃手机连接；新连接替换旧连接（避免同一台手机重连产生双连接）
-    if (this.activeWs && this.activeWs !== ws) {
-      const prev = this.activeWs
-      this.cleanupSocket(prev, true)
+  private attachClient(ws: WebSocket, device: StoredPairedDevice, transport: ConnectionTransport): void {
+    const wasAnyConnected = this.isPhoneConnected
+    // 仅当「同一台设备 (相同 device.id)」重连时才替换该设备自己的旧连接；
+    // 不同已配对设备（如手机 + Android 平板）允许同时在线协同，彻底杜绝 4001 无限互踢重连死循环！
+    const existingSameDevice = this.clients.get(device.id)
+    if (existingSameDevice && existingSameDevice.ws !== ws) {
+      this.cleanupSocket(device.id, existingSameDevice.ws, true)
       try {
-        prev.close(4001, 'REPLACED_BY_NEW_CONNECTION')
+        existingSameDevice.ws.close(4002, 'REPLACED_BY_SAME_DEVICE')
       } catch {}
     }
 
-    this.activeWs = ws
-    this.activeDevice = device
-    this.activeMode = 'mic'
-    this.activeSource = 'idle'
-    this.lastPongAt = Date.now()
-    this.startHeartbeat()
+    const session: ClientSession = {
+      ws,
+      device,
+      mode: 'mic',
+      transport,
+      lastPongAt: Date.now(),
+      connectedAt: Date.now()
+    }
+    this.clients.set(device.id, session)
+    if (!this.preferredPrimaryDeviceId) {
+      this.preferredPrimaryDeviceId = device.id
+    }
+    this.ensureHeartbeatRunning()
 
     ws.on('pong', () => {
-      this.lastPongAt = Date.now()
+      const cur = this.clients.get(device.id)
+      if (cur && cur.ws === ws) cur.lastPongAt = Date.now()
     })
     ws.on('message', (data, isBinary) => {
-      this.lastPongAt = Date.now()
-      if (isBinary) this.handleBinaryFrame(Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer))
-      else void this.handleControlMessage(ws, device, String(data))
+      const cur = this.clients.get(device.id)
+      if (cur && cur.ws === ws) cur.lastPongAt = Date.now()
+      if (isBinary) {
+        this.handleBinaryFrame(device.id, Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer))
+      } else {
+        void this.handleControlMessage(ws, device, String(data))
+      }
     })
-    ws.on('close', () => this.cleanupSocket(ws, false))
-    ws.on('error', () => this.cleanupSocket(ws, false))
+    ws.on('close', () => this.cleanupSocket(device.id, ws, false))
+    ws.on('error', () => this.cleanupSocket(device.id, ws, false))
 
-    this.pushHelloState()
-    this.opts.callbacks.onPhoneConnectedChanged?.(true)
+    this.sendJson(ws, this.buildHelloPayload())
+    if (!wasAnyConnected) {
+      this.opts.callbacks.onPhoneConnectedChanged?.(true)
+    }
     this.emitStatus()
   }
 
-  private cleanupSocket(ws: WebSocket, replaced: boolean): void {
-    if (this.activeWs !== ws) return
-    this.stopHeartbeat()
-    this.activeWs = null
-    this.activeDevice = null
-    this.phoneAudioLevel = 0
-    this.opts.callbacks.onAudioLevel?.(0)
+  private cleanupSocket(deviceId: string, ws: WebSocket, replaced: boolean): void {
+    const cur = this.clients.get(deviceId)
+    if (!cur || cur.ws !== ws) return
+    this.clients.delete(deviceId)
 
-    if (this.audioSessions.isRecording) {
+    // 仅当断开的这台设备正好持有当前活跃录音会话时，才中止该音频流；其他在线设备断开绝不干扰正在录音的主设备！
+    if (this.audioSessions.isRecording && this.audioSessions.currentDeviceId === deviceId) {
+      this.phoneAudioLevel = 0
+      this.opts.callbacks.onAudioLevel?.(0)
       const aborted = this.audioSessions.abort()
       if (aborted) {
         this.audioResults.set(aborted.sessionId, {
@@ -1006,25 +1358,30 @@ export class LanBridgeServer {
         }
         this.opts.callbacks.onAudioAbortDisconnect(aborted.sessionId, aborted.purpose)
       }
+      this.activeSource = 'idle'
     }
-    this.activeSource = 'idle'
-    this.opts.callbacks.onPhoneConnectedChanged?.(false)
+
+    if (this.clients.size === 0) {
+      this.stopHeartbeat()
+      this.opts.callbacks.onPhoneConnectedChanged?.(false)
+    }
     this.emitStatus()
   }
 
-  private startHeartbeat(): void {
-    this.stopHeartbeat()
+  private ensureHeartbeatRunning(): void {
+    if (this.heartbeatTimer) return
     this.heartbeatTimer = setInterval(() => {
-      const ws = this.activeWs
-      if (!ws) return
-      if (Date.now() - this.lastPongAt > HEARTBEAT_TIMEOUT_MS) {
-        ws.terminate()
-        return
-      }
-      if (ws.readyState === WebSocket.OPEN) {
-        try {
-          ws.ping()
-        } catch {}
+      const now = Date.now()
+      for (const sess of [...this.clients.values()]) {
+        if (now - sess.lastPongAt > HEARTBEAT_TIMEOUT_MS) {
+          sess.ws.terminate()
+          continue
+        }
+        if (sess.ws.readyState === WebSocket.OPEN) {
+          try {
+            sess.ws.ping()
+          } catch {}
+        }
       }
     }, HEARTBEAT_INTERVAL_MS)
   }
@@ -1038,13 +1395,14 @@ export class LanBridgeServer {
 
   // ---------- 二进制音频帧处理 ----------
 
-  private handleBinaryFrame(raw: Buffer): void {
+  private handleBinaryFrame(deviceId: string, raw: Buffer): void {
+    if (this.audioSessions.currentDeviceId && this.audioSessions.currentDeviceId !== deviceId) return
     const frame = decodeAudioFrame(raw)
     if (!frame) return
     const pushed = this.audioSessions.pushFrame(frame)
     if (!pushed) return
 
-    this.opts.callbacks.onAudioPcm(frame.sessionId, pushed.purpose, pushed.samples, pushed.rms)
+    this.opts.callbacks.onAudioPcm(frame.sessionId, pushed.purpose, pushed.samples, pushed.rms, pushed.sampleRate)
     const now = Date.now()
     if (now - this.lastLevelEmitAt >= 60) {
       this.lastLevelEmitAt = now
@@ -1071,8 +1429,7 @@ export class LanBridgeServer {
 
       case 'mode.state':
         if (msg.mode === 'mic' || msg.mode === 'system_mic' || msg.mode === 'text' || msg.mode === 'transfer') {
-          // 切走模式时若仍有活跃音频会话，服务端也兜底立即清空残余缓冲（注：切到互传页不影响电脑通用麦克风后台收音）
-          if (this.audioSessions.isRecording) {
+          if (this.audioSessions.isRecording && this.audioSessions.currentDeviceId === device.id) {
             const curPurpose = this.audioSessions.currentPurpose
             const mismatch =
               (curPurpose === 'dictate' && msg.mode !== 'mic') ||
@@ -1085,7 +1442,10 @@ export class LanBridgeServer {
               }
             }
           }
-          this.activeMode = msg.mode
+          const sess = this.clients.get(device.id)
+          if (sess && sess.ws === ws) {
+            sess.mode = msg.mode
+          }
           this.emitStatus()
         }
         return
@@ -1123,6 +1483,51 @@ export class LanBridgeServer {
       case 'text.send':
         await this.onTextSend(ws, device, msg)
         return
+
+      case 'ocr.recognize':
+        await this.onOcrRecognizeWs(ws, device, msg)
+        return
+    }
+  }
+
+  private async onOcrRecognizeWs(ws: WebSocket, device: StoredPairedDevice, msg: OcrRecognizeMsg): Promise<void> {
+    const reqId = String(msg.reqId ?? '').trim()
+    if (!this.opts.callbacks.onOcrRecognize) {
+      this.sendJson(ws, { type: 'ocr.result', reqId, ok: false, error: '当前电脑端未启用拍题公式识别模块' })
+      return
+    }
+    this.activeSource = 'phone-ocr'
+    this.emitStatus()
+    try {
+      const result = await this.opts.callbacks.onOcrRecognize(
+        {
+          imageDataUrl: msg.imageDataUrl,
+          subject: msg.subject,
+          format: msg.format,
+          delivery: msg.delivery ?? 'paste',
+          customPromptHint: msg.customPromptHint,
+          sourceDeviceName: device.name
+        },
+        device
+      )
+      this.activeSource = 'idle'
+      this.lastActivity = {
+        kind: 'phone-ocr',
+        at: Date.now(),
+        preview: result.ok ? result.text.replace(/\s+/g, ' ').slice(0, 60) : (result.error ?? '识别失败').slice(0, 60),
+        status: !result.ok ? 'error' : result.deliveryStatus === 'pasted' ? 'pasted' : 'manual_copy'
+      }
+      this.emitStatus()
+      this.sendJson(ws, { type: 'ocr.result', reqId, ...result })
+    } catch (err) {
+      this.activeSource = 'idle'
+      this.emitStatus()
+      this.sendJson(ws, {
+        type: 'ocr.result',
+        reqId,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err)
+      })
     }
   }
 
@@ -1133,7 +1538,7 @@ export class LanBridgeServer {
     if (this.audioResults.has(msg.sessionId) || this.audioProcessing.has(msg.sessionId)) {
       return this.sendJson(ws, { type: 'audio.rejected', sessionId: msg.sessionId, reason: '重复的录音会话 ID' })
     }
-    const localStart = this.audioSessions.start(msg)
+    const localStart = this.audioSessions.start(msg, device.id)
     if (!localStart.ok) {
       return this.sendJson(ws, { type: 'audio.rejected', sessionId: msg.sessionId, reason: localStart.error })
     }
@@ -1142,12 +1547,15 @@ export class LanBridgeServer {
       this.audioSessions.abort(msg.sessionId)
       return this.sendJson(ws, { type: 'audio.rejected', sessionId: msg.sessionId, reason: hostStart.error })
     }
+    this.preferredPrimaryDeviceId = device.id
     this.activeSource = localStart.purpose === 'system_mic' ? 'phone-system-mic' : 'phone-audio'
     this.emitStatus()
     this.sendJson(ws, {
       type: 'audio.ack',
       sessionId: msg.sessionId,
       purpose: localStart.purpose,
+      sampleRate: localStart.sampleRate,
+      encoding: localStart.encoding,
       status: 'recording'
     })
   }
@@ -1156,13 +1564,11 @@ export class LanBridgeServer {
     const sid = msg.sessionId
     if (!sid) return
 
-    // 幂等校验 1：已落定终态的 sessionId 绝不重复识别或重复粘贴，直接重发回执
     const cached = this.audioResults.get(sid)
     if (cached) {
       this.sendJson(ws, cached)
       return
     }
-    // 幂等校验 2：正在识别中的重复 audio.end 直接等待同一 Promise
     const inFlight = this.audioProcessing.get(sid)
     if (inFlight) {
       const res = await inFlight
@@ -1252,13 +1658,11 @@ export class LanBridgeServer {
     if (!msgId) {
       return this.sendJson(ws, { type: 'text.ack', msgId: '', status: 'rejected', reason: '缺少 msgId' })
     }
-    // 幂等校验 1：已处理过的 msgId 直接回放原 ack，绝不重复粘贴
     const cached = this.textResults.get(msgId)
     if (cached) {
       this.sendJson(ws, cached)
       return
     }
-    // 幂等校验 2：处理中的同一 msgId 复用同一 Promise
     const inFlight = this.textProcessing.get(msgId)
     if (inFlight) {
       const ack = await inFlight
@@ -1323,6 +1727,14 @@ export class LanBridgeServer {
       createdAt: msg.createdAt
     })
     if (!duplicate) this.opts.callbacks.onTransferReceived?.(item)
+    // 若还有其他已配对设备同时在线（如手机发剪贴板，平板同步接收），自动广播给其余在线设备！
+    if (!duplicate) {
+      for (const peer of this.openClientSessions()) {
+        if (peer.device.id !== device.id) {
+          this.pushTransferOfferToWs(peer.ws, item)
+        }
+      }
+    }
     this.sendJson(ws, { type: 'transfer.ack', id: item.id, status: 'done', duplicate })
   }
 

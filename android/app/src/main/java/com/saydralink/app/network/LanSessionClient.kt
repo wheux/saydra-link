@@ -206,6 +206,14 @@ class LanSessionClient(
                     _disconnectedEvents.tryEmit(DisconnectCategory.REVOKED to "设备授权已被电脑撤销")
                     return
                 }
+                if (code == 4001 || code == 4002) {
+                    // 修复 4001/4002 互踢重连死循环：被同设备新连接或旧版单连接服务端替换时不自动高频抢连，保留配对等待用户手动或回前台恢复
+                    onDiag("ws_replaced", "code=$code reason=$reason")
+                    val msg = "当前连接已被新会话接管（保留原配对，点击「重新连接」即可恢复）"
+                    _connectionState.value = ConnectionState.Disconnected(DisconnectCategory.REPLACED_BY_PEER, msg, 0)
+                    _disconnectedEvents.tryEmit(DisconnectCategory.REPLACED_BY_PEER to msg)
+                    return
+                }
                 if (!manualDisconnect) {
                     val category = if (code == 1001) DisconnectCategory.CLOSED_BY_SERVER else DisconnectCategory.NETWORK_LOST
                     val msg = if (code == 1001) "电脑端已停止局域网接收器（保留原配对）" else reason.ifBlank { "连接已关闭（$code）" }
@@ -335,7 +343,11 @@ class LanSessionClient(
                     refineReady = json.optBoolean("refineReady", false),
                     refineModelLabel = json.optString("refineModelLabel", ""),
                     transferSupported = json.optBoolean("transferSupported", false),
-                    clipboardSyncEnabled = json.optBoolean("clipboardSyncEnabled", false)
+                    clipboardSyncEnabled = json.optBoolean("clipboardSyncEnabled", false),
+                    multiDeviceSupported = json.optBoolean("multiDeviceSupported", false),
+                    usbDirectSupported = json.optBoolean("usbDirectSupported", false),
+                    ocrSupported = json.optBoolean("ocrSupported", false),
+                    ocrReady = json.optBoolean("ocrReady", false)
                 )
             }
             "audio.rejected" -> {
@@ -435,7 +447,13 @@ class LanSessionClient(
         sessionId: UUID,
         purpose: String = "dictate",
         refine: String = "raw",
-        triggerId: String? = null
+        triggerId: String? = null,
+        sampleRate: Int = AudioFrameCodec.SAMPLE_RATE,
+        frameMs: Int = AudioFrameCodec.FRAME_MS,
+        useAdpcm: Boolean = false,
+        enableAec: Boolean = false,
+        enableNs: Boolean = false,
+        enableAgc: Boolean = false
     ): Boolean {
         val ws = webSocket ?: return false
         if (purpose == "dictate") clearPartialCaption()
@@ -445,10 +463,18 @@ class LanSessionClient(
             if (!triggerId.isNullOrBlank()) put("triggerId", triggerId)
             put("purpose", purpose)
             if (purpose == "dictate") put("refine", refine)
-            put("encoding", "pcm_s16le")
-            put("sampleRate", AudioFrameCodec.SAMPLE_RATE)
+            put("encoding", if (useAdpcm) "ima_adpcm" else "pcm_s16le")
+            put("sampleRate", sampleRate)
             put("channels", AudioFrameCodec.CHANNELS)
-            put("frameMs", AudioFrameCodec.FRAME_MS)
+            put("frameMs", frameMs)
+            put(
+                "dsp",
+                JSONObject().apply {
+                    put("aec", enableAec)
+                    put("ns", enableNs)
+                    put("agc", enableAgc)
+                }
+            )
             put("startedAt", System.currentTimeMillis())
         }
         return ws.send(obj.toString())
@@ -473,9 +499,15 @@ class LanSessionClient(
         return ws.send(obj.toString())
     }
 
-    fun sendAudioFrame(sessionId: UUID, seq: Int, pcmBytes: ByteArray, length: Int): Boolean {
+    fun sendAudioFrame(
+        sessionId: UUID,
+        seq: Int,
+        pcmBytes: ByteArray,
+        length: Int,
+        useAdpcm: Boolean = false
+    ): Boolean {
         val ws = webSocket ?: return false
-        val packet = AudioFrameCodec.encodeFrame(sessionId, seq, pcmBytes, length)
+        val packet = AudioFrameCodec.encodeFrame(sessionId, seq, pcmBytes, length, useAdpcm = useAdpcm)
         return ws.send(packet.toByteString(0, packet.size))
     }
 

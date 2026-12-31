@@ -1,11 +1,23 @@
-// 局域网三模式互联二进制音频帧编解码、PCM 转换、内存 WAV 封装与幂等缓存（无 Electron 依赖，可直接单测）
-import type { AudioPurpose, PhoneMode, RefineMode, TransferSource, TransferStatus } from '../../shared/lan-types'
+// 局域网与 USB 互联二进制音频帧编解码（支持 16k/24k/48kHz 宽频 + PCM16 / IMA-ADPCM 4:1 低延迟抗弱网编码）、
+// 抗混叠重采样、内存 WAV 封装与幂等缓存（无 Electron 依赖，可直接单测）
+import type {
+  AudioDspFlags,
+  AudioEncoding,
+  AudioPurpose,
+  OcrStemDelivery,
+  PhoneMode,
+  RefineMode,
+  TransferSource,
+  TransferStatus
+} from '../../shared/lan-types'
 import type { FormulaOutputFormat, SpeechProcessMode, SubjectDictRule, SubjectMode } from '../../shared/speech-engine'
 
 export const PROTOCOL_VERSION = 1
 export const AUDIO_MAGIC = 0x534c // "SL"
 export const AUDIO_HEADER_BYTES = 24
+export const AUDIO_FLAG_IMA_ADPCM = 0x01
 export const TARGET_SAMPLE_RATE = 16_000
+export const SUPPORTED_SAMPLE_RATES = [16_000, 24_000, 48_000] as const
 export const TARGET_CHANNELS = 1
 export const TARGET_FRAME_MS = 40
 
@@ -20,10 +32,11 @@ export interface AudioStartMsg {
   subject?: SubjectMode
   format?: FormulaOutputFormat
   processMode?: SpeechProcessMode
-  encoding: 'pcm_s16le'
+  encoding: AudioEncoding
   sampleRate: number
   channels: number
   frameMs?: number
+  dsp?: AudioDspFlags
   startedAt?: number
 }
 
@@ -99,6 +112,16 @@ export interface TransferProgressMsg {
   error?: string
 }
 
+export interface OcrRecognizeMsg {
+  type: 'ocr.recognize'
+  reqId: string
+  imageDataUrl: string
+  subject?: SubjectMode
+  format?: FormulaOutputFormat
+  delivery?: OcrStemDelivery
+  customPromptHint?: string
+}
+
 export type ClientControlMsg =
   | AudioStartMsg
   | AudioEndMsg
@@ -110,6 +133,7 @@ export type ClientControlMsg =
   | TransferProgressMsg
   | DictSyncMsg
   | RemoteAckMsg
+  | OcrRecognizeMsg
 
 export interface AudioResultPayload {
   type: 'audio.result'
@@ -150,7 +174,7 @@ export function bytesToUuid(buf: Buffer, offset = 0): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
 }
 
-// ---------- 二进制音频帧编解码 ----------
+// ---------- 二进制音频帧编解码（兼容 PCM16LE 与独立帧头 IMA-ADPCM） ----------
 
 export interface DecodedAudioFrame {
   version: number
@@ -160,15 +184,21 @@ export interface DecodedAudioFrame {
   pcmBytes: Buffer
 }
 
-export function encodeAudioFrame(sessionId: string, seq: number, pcmBytes: Buffer, flags = 0): Buffer {
-  if (pcmBytes.length % 2 !== 0) throw new Error('PCM 16-bit 字节长度必须为偶数')
-  const out = Buffer.allocUnsafe(AUDIO_HEADER_BYTES + pcmBytes.length)
+export function encodeAudioFrame(sessionId: string, seq: number, payloadBytes: Buffer, flags = 0): Buffer {
+  const isAdpcm = (flags & AUDIO_FLAG_IMA_ADPCM) !== 0
+  if (!isAdpcm && payloadBytes.length % 2 !== 0) {
+    throw new Error('PCM 16-bit 字节长度必须为偶数')
+  }
+  if (isAdpcm && payloadBytes.length < 5) {
+    throw new Error('IMA-ADPCM 帧载荷至少需要 5 字节（4 字节状态头 + 样本数据）')
+  }
+  const out = Buffer.allocUnsafe(AUDIO_HEADER_BYTES + payloadBytes.length)
   out.writeUInt16BE(AUDIO_MAGIC, 0)
   out.writeUInt8(PROTOCOL_VERSION, 2)
   out.writeUInt8(flags, 3)
   uuidToBytes(sessionId).copy(out, 4)
   out.writeUInt32BE(seq >>> 0, 20)
-  pcmBytes.copy(out, AUDIO_HEADER_BYTES)
+  payloadBytes.copy(out, AUDIO_HEADER_BYTES)
   return out
 }
 
@@ -179,11 +209,138 @@ export function decodeAudioFrame(raw: Buffer): DecodedAudioFrame | null {
   if (version !== PROTOCOL_VERSION) return null
   const flags = raw.readUInt8(3)
   const payloadLen = raw.length - AUDIO_HEADER_BYTES
-  if (payloadLen <= 0 || payloadLen % 2 !== 0) return null
+  const isAdpcm = (flags & AUDIO_FLAG_IMA_ADPCM) !== 0
+  if (payloadLen <= 0) return null
+  if (!isAdpcm && payloadLen % 2 !== 0) return null
+  if (isAdpcm && payloadLen < 5) return null
   const sessionId = bytesToUuid(raw, 4)
   const seq = raw.readUInt32BE(20)
   const pcmBytes = raw.subarray(AUDIO_HEADER_BYTES)
   return { version, flags, sessionId, seq, pcmBytes }
+}
+
+// ---------- IMA-ADPCM 4:1 无状态跨包低延迟编解码器（每帧自包含预测头，丢包不串帧） ----------
+
+const IMA_INDEX_TABLE = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8] as const
+const IMA_STEP_TABLE = [
+  7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107,
+  118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963,
+  1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894,
+  6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794,
+  32767
+] as const
+
+/**
+ * 将一帧 16-bit PCM LE 编码为独立自同步 IMA-ADPCM 块：
+ * Header (4B): [predictor: int16LE, stepIndex: uint8, oddTailFlag: uint8]
+ * Body: 每字节打包 2 个 4-bit 样本（低 4 位在前，高 4 位在后）。
+ */
+export function encodeImaAdpcmFrame(pcm16Le: Buffer, initialStepIndex = 0): Buffer {
+  const sampleCount = Math.floor(pcm16Le.length / 2)
+  if (sampleCount <= 0) throw new Error('IMA-ADPCM 输入样本不能为空')
+  const firstSample = pcm16Le.readInt16LE(0)
+  let predictor = firstSample
+  let stepIndex = Math.max(0, Math.min(88, initialStepIndex))
+  const remaining = sampleCount - 1
+  const bodyBytes = Math.ceil(remaining / 2)
+  const out = Buffer.allocUnsafe(4 + Math.max(1, bodyBytes))
+  out.writeInt16LE(predictor, 0)
+  out.writeUInt8(stepIndex, 2)
+  out.writeUInt8(remaining & 1, 3)
+  if (remaining === 0) {
+    out.writeUInt8(0, 4)
+    return out
+  }
+
+  let bytePos = 4
+  let lowNibble = -1
+  for (let i = 1; i < sampleCount; i++) {
+    const sample = pcm16Le.readInt16LE(i * 2)
+    const step = IMA_STEP_TABLE[stepIndex]
+    let diff = sample - predictor
+    let nibble = 0
+    if (diff < 0) {
+      nibble = 8
+      diff = -diff
+    }
+    let vpdiff = step >> 3
+    if (diff >= step) {
+      nibble |= 4
+      diff -= step
+      vpdiff += step
+    }
+    if (diff >= step >> 1) {
+      nibble |= 2
+      diff -= step >> 1
+      vpdiff += step >> 1
+    }
+    if (diff >= step >> 2) {
+      nibble |= 1
+      vpdiff += step >> 2
+    }
+
+    if (nibble & 8) predictor -= vpdiff
+    else predictor += vpdiff
+    if (predictor > 32767) predictor = 32767
+    else if (predictor < -32768) predictor = -32768
+
+    stepIndex += IMA_INDEX_TABLE[nibble]
+    if (stepIndex < 0) stepIndex = 0
+    else if (stepIndex > 88) stepIndex = 88
+
+    if (lowNibble < 0) {
+      lowNibble = nibble & 0x0f
+    } else {
+      out[bytePos++] = lowNibble | ((nibble & 0x0f) << 4)
+      lowNibble = -1
+    }
+  }
+  if (lowNibble >= 0) {
+    out[bytePos++] = lowNibble
+  }
+  return out.subarray(0, bytePos)
+}
+
+export function decodeImaAdpcmToFloat32(adpcmBytes: Buffer): { samples: Float32Array; rms: number } {
+  if (adpcmBytes.length < 4) return { samples: new Float32Array(0), rms: 0 }
+  let predictor = adpcmBytes.readInt16LE(0)
+  let stepIndex = Math.max(0, Math.min(88, adpcmBytes.readUInt8(2)))
+  const hasOddTail = (adpcmBytes.readUInt8(3) & 1) === 1
+  const dataBytes = adpcmBytes.length - 4
+  const remaining = dataBytes === 0 ? 0 : dataBytes * 2 - (hasOddTail ? 1 : 0)
+  const totalSamples = 1 + Math.max(0, remaining)
+  const samples = new Float32Array(totalSamples)
+
+  const firstF = predictor / 32768
+  samples[0] = firstF
+  let energy = firstF * firstF
+  let outIdx = 1
+
+  for (let b = 4; b < adpcmBytes.length && outIdx < totalSamples; b++) {
+    const packed = adpcmBytes[b]
+    for (let shift = 0; shift <= 4 && outIdx < totalSamples; shift += 4) {
+      const nibble = (packed >> shift) & 0x0f
+      const step = IMA_STEP_TABLE[stepIndex]
+      let vpdiff = step >> 3
+      if (nibble & 4) vpdiff += step
+      if (nibble & 2) vpdiff += step >> 1
+      if (nibble & 1) vpdiff += step >> 2
+      if (nibble & 8) predictor -= vpdiff
+      else predictor += vpdiff
+      if (predictor > 32767) predictor = 32767
+      else if (predictor < -32768) predictor = -32768
+
+      stepIndex += IMA_INDEX_TABLE[nibble]
+      if (stepIndex < 0) stepIndex = 0
+      else if (stepIndex > 88) stepIndex = 88
+
+      const v = predictor / 32768
+      samples[outIdx++] = v
+      energy += v * v
+    }
+  }
+  const rms = totalSamples > 0 ? Math.sqrt(energy / totalSamples) : 0
+  return { samples, rms }
 }
 
 // ---------- PCM 16-bit LE -> Float32 + RMS 计算 ----------
@@ -199,6 +356,38 @@ export function pcm16LeToFloat32(pcmBytes: Buffer): { samples: Float32Array; rms
   }
   const rms = count > 0 ? Math.sqrt(energy / count) : 0
   return { samples, rms }
+}
+
+/**
+ * 宽频音频抗混叠下采样至 16 kHz（供 48kHz / 24kHz 通用麦克风并行听写分流与 ASR 引擎统一使用）。
+ */
+export function resampleFloat32To16k(samples: Float32Array, srcRate: number): Float32Array {
+  if (srcRate === TARGET_SAMPLE_RATE || samples.length === 0) return samples
+  if (srcRate === 48_000) {
+    // 3:1 精确抗混叠低通抽取（3-tap 三角平滑核 [0.25, 0.5, 0.25] 抑制 >8kHz 折叠混叠）
+    const outLen = Math.floor(samples.length / 3)
+    const out = new Float32Array(outLen)
+    for (let i = 0; i < outLen; i++) {
+      const center = i * 3 + 1
+      const prev = samples[center - 1]
+      const cur = samples[center]
+      const next = center + 1 < samples.length ? samples[center + 1] : cur
+      out[i] = 0.25 * prev + 0.5 * cur + 0.25 * next
+    }
+    return out
+  }
+  const ratio = srcRate / TARGET_SAMPLE_RATE
+  const outLen = Math.max(1, Math.round(samples.length / ratio))
+  const out = new Float32Array(outLen)
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * ratio
+    const idx = Math.floor(pos)
+    const frac = pos - idx
+    const s0 = samples[Math.min(idx, samples.length - 1)]
+    const s1 = samples[Math.min(idx + 1, samples.length - 1)]
+    out[i] = s0 + (s1 - s0) * frac
+  }
+  return out
 }
 
 export function concatFloat32(chunks: Float32Array[]): Float32Array {

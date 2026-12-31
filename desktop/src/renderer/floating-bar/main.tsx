@@ -320,6 +320,7 @@ function App() {
   const [fading, setFading] = useState(false)
   const [showIdle, setShowIdle] = useState(false) // hidden until settings say otherwise: no flash when it is off
   const [liveText, setLiveText] = useState<LiveText | null>(null)
+  const [fileDragOver, setFileDragOver] = useState(false)
   const soundsOn = useRef(true)
   const phoneLevelRef = useRef(0)
 
@@ -382,8 +383,8 @@ function App() {
     }
     reportDevices()
     navigator.mediaDevices?.addEventListener?.('devicechange', reportDevices)
-    window.rea.onVmicStart(async ({ sinkDeviceId, muted }) => {
-      const res = await vmic.start(sinkDeviceId, muted)
+    window.rea.onVmicStart(async ({ sinkDeviceId, muted, sampleRate }) => {
+      const res = await vmic.start(sinkDeviceId, muted, sampleRate)
       if (!res.ok) {
         window.rea.sendVmicStats({ bufferMs: 0, underruns: 0, overruns: 0, error: res.error })
       }
@@ -575,15 +576,45 @@ function App() {
         <div class={`source-badge ${inputSource ?? ''}`}>{sourceBadge}</div>
       )}
       {translate && <TranslateChip target={translate} />}
-      <div class="pill-wrap">
-        <Tooltip text="点击开始录音" show={status === 'hover'} />
+      <div
+        class="pill-wrap"
+        onDragOver={(e) => {
+          if (e.dataTransfer?.types?.includes('Files')) {
+            e.preventDefault()
+            e.dataTransfer.dropEffect = 'copy'
+            if (!fileDragOver) {
+              setFileDragOver(true)
+              window.rea.setInteractive(true)
+            }
+          }
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget === e.target || !e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setFileDragOver(false)
+            if (!hovering) window.rea.setInteractive(false)
+          }
+        }}
+        onDrop={(e) => {
+          e.preventDefault()
+          setFileDragOver(false)
+          if (!hovering) window.rea.setInteractive(false)
+          const files = Array.from(e.dataTransfer?.files ?? [])
+          if (!files.length) return
+          const paths = window.rea.resolveDroppedFilePaths(files)
+          if (paths.length) {
+            void window.rea.transferDropSendFiles(paths)
+          }
+        }}
+      >
+        <Tooltip text={fileDragOver ? '松手快传文件到手机 / 平板' : '点击开始录音'} show={fileDragOver || status === 'hover'} />
         <div
           class="pill"
           data-status={status}
           data-mode={mode}
+          data-dropping={fileDragOver ? '' : undefined}
           data-countdown={countdown ? '' : undefined}
           data-live={mic === 'live' ? '' : undefined}
-          data-hidden={status === 'idle' && !showIdle ? '' : undefined}
+          data-hidden={status === 'idle' && !showIdle && !fileDragOver ? '' : undefined}
           onMouseEnter={enter}
           onMouseLeave={leave}
           onClick={() => status === 'hover' && window.rea.sendAction('pill-click')}
