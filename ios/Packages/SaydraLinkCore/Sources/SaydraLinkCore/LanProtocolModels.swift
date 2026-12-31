@@ -232,12 +232,13 @@ public enum OutboundControlMessage {
         encoding: String = "pcm_s16le",
         sampleRate: Int = 48_000,
         channels: Int = 1,
-        frameMs: Int = 20
+        frameMs: Int = 20,
+        dictate: Bool = false
     ) -> String {
         encodeJSON([
             "type": "audio.start",
             "sessionId": sessionId.lowercased(),
-            "purpose": "system_mic",
+            "purpose": dictate ? "dictate" : "system_mic",
             "encoding": encoding,
             "sampleRate": sampleRate,
             "channels": channels,

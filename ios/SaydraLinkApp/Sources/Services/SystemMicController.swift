@@ -107,7 +107,7 @@ final class BoundedAudioFrameQueue {
 }
 
 /// App 级单例持有的 48kHz 单声道 20ms PCM16LE 通用麦克风控制器。
-/// - 与页面视图生命周期彻底隔离：切换到拍题、草稿、设置、分屏或分享面板绝不关闭通用麦；
+/// - 与页面视图生命周期彻底隔离：切换到英语、听写、设置、分屏或分享面板绝不关闭通用麦；
 /// - 严格执行 `mode.state` -> `audio.start` -> 等待匹配 `sessionId` 的 `audio.ack` -> 推流时序；
 /// - 通过 `AudioCaptureArbiter` 与本地听写统一互斥，通过 `(serverId, connectionGeneration, sessionId)` 严格隔离跨主机/重连帧；
 /// - 支持 B01（30s 自动恢复保留原静音态）、B02（静音立即清洗残余缓冲与队列）、B03（发送失败彻底收口释放硬件）。
@@ -216,7 +216,56 @@ public final class SystemMicController: ObservableObject {
 
     // MARK: - 用户操作入口
 
-    public func startSystemMic(initialMuted: Bool = false) async {
+
+    @Published private(set) var dictationOnly = false
+    @Published private(set) var parallelToken: String?
+    @Published private(set) var pendingAction: String?
+    @Published private(set) var controlNotice = ""
+    private var pendingId: String?
+    private var controlTimeout: Task<Void, Never>?
+    private var resultId: String?
+
+    func control(_ action: String) {
+        guard pendingId == nil else { return }
+        var sid = ""
+        if case .live(_, let id, _) = status { sid = id }
+        let id = UUID().uuidString
+        let token = action == "begin" ? id : (parallelToken ?? "")
+        let payload = ["type":"voice.control","action":action,"id":id,"session":sid,"token":token]
+        guard let data = try? JSONEncoder().encode(payload), let json = String(data:data,encoding:.utf8),
+              lanManager.sendControlText(json, expectedGeneration: lanManager.currentConnectionGeneration) else {
+            controlNotice = "请先连接电脑"
+            return
+        }
+        pendingId = id
+        pendingAction = action
+        controlNotice = "等待电脑确认…"
+        controlTimeout = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled, let self, self.pendingId == id else { return }
+            self.pendingId = nil
+            self.pendingAction = nil
+            if action == "begin" {
+                self.parallelToken = token
+                self.control("cancel")
+            }
+            self.controlNotice = "电脑未确认，请检查版本和连接。听写状态不明时请取消。"
+        }
+    }
+
+    private func receiveAck(_ id: String, _ error: String) {
+        guard pendingId == id else { return }
+        controlTimeout?.cancel()
+        defer { pendingId = nil; pendingAction = nil }
+        if pendingAction == "finish" || pendingAction == "cancel" {
+            if error.isEmpty || error.contains("已结束") { parallelToken = nil }
+        }
+        guard error.isEmpty else { controlNotice = error; return }
+        if pendingAction == "begin" { parallelToken = id }
+        controlNotice = pendingAction == "finish" ? "已交给电脑处理，请核对输入结果" : "电脑已接收"
+    }
+
+    public func startSystemMic(initialMuted: Bool = false, dictate: Bool = false) async {
         autoResumeTicket = nil
         guard !sessionGuard.isOccupyingMicrophone, activeArbiterToken == nil else { return }
 
@@ -228,7 +277,7 @@ public final class SystemMicController: ObservableObject {
             status = .notice(message: "正在等待电脑端握手信息（hello），请稍候再试", isError: true)
             return
         }
-        guard hello.virtualMicReady else {
+        guard dictate || hello.virtualMicReady else {
             status = .notice(
                 message: "电脑端尚未就绪虚拟麦克风输出（例如 VB-CABLE 的 CABLE Input），请先在电脑端配置虚拟声卡",
                 isError: true
@@ -239,7 +288,7 @@ public final class SystemMicController: ObservableObject {
         // B04：在任何 await 权限前先取得独占租约，防连点重入与本地听写并发抢占
         guard let leaseToken = arbiter.tryAcquireSystemMic() else {
             status = .notice(
-                message: "本地分段听写正在使用麦克风，请先完成或取消听写后再开启通用麦",
+                message: "麦克风正在启动或已有录音任务",
                 isError: true
             )
             return
@@ -263,7 +312,7 @@ public final class SystemMicController: ObservableObject {
               lanManager.currentConnectionGeneration == startGeneration,
               lanManager.activeHost?.serverId == startServerId,
               let latestHello = lanManager.helloState,
-              latestHello.virtualMicReady,
+              dictate || latestHello.virtualMicReady,
               !sessionGuard.isOccupyingMicrophone else {
             releaseArbiterLease()
             status = .notice(message: "连接状态在等待麦克风权限期间发生变化，请重新点击开始供音", isError: true)
@@ -271,6 +320,8 @@ public final class SystemMicController: ObservableObject {
         }
 
         let sessionId = UUID().uuidString.lowercased()
+        resultId = nil
+        controlNotice = ""
         let box = CaptureRuntimeBox(initialMuted: initialMuted)
         let queue = BoundedAudioFrameQueue(capacity: 16)
 
@@ -284,6 +335,7 @@ public final class SystemMicController: ObservableObject {
             return
         }
 
+        dictationOnly = dictate
         runtimeBox = box
         frameQueue = queue
         boundServerId = startServerId
@@ -291,12 +343,12 @@ public final class SystemMicController: ObservableObject {
         sentFrames = 0
         droppedLocalFrames = 0
         sessionGuard.beginSession(sessionId: sessionId, initialMuted: initialMuted)
-        lanManager.setSystemMicModeLock(true)
+        lanManager.setSystemMicModeLock(!dictate)
         status = .starting(pcName: latestHello.pcName.isEmpty ? host.pcName : latestHello.pcName, sessionId: sessionId)
 
         // 严格按协议时序：先发 mode.state，再发 audio.start，均绑定代际并监控异步发送错误（B03 / B05）
         _ = lanManager.sendControlText(
-            OutboundControlMessage.modeState(.systemMic),
+            OutboundControlMessage.modeState(dictate ? .mic : .systemMic),
             expectedGeneration: startGeneration
         )
         let startMsg = OutboundControlMessage.systemMicAudioStart(
@@ -304,7 +356,8 @@ public final class SystemMicController: ObservableObject {
             encoding: "pcm_s16le",
             sampleRate: AudioFrameCodec.systemMicSampleRate,
             channels: AudioFrameCodec.systemMicChannels,
-            frameMs: AudioFrameCodec.systemMicFrameMs
+            frameMs: AudioFrameCodec.systemMicFrameMs,
+            dictate: dictate
         )
         let sentOK = lanManager.sendControlText(
             startMsg,
@@ -343,7 +396,8 @@ public final class SystemMicController: ObservableObject {
     }
 
     /// 用户主动停止供音：立即关闭本地采集与队列（零尾音），随后发送 `audio.end`。
-    public func stopSystemMicByUser() {
+    public func stopSystemMicByUser(cancel: Bool = false) {
+        let wasDictation = dictationOnly
         autoResumeTicket = nil
         ackTimeoutTask?.cancel()
         ackTimeoutTask = nil
@@ -357,7 +411,8 @@ public final class SystemMicController: ObservableObject {
         lanManager.setSystemMicModeLock(false)
 
         if let terminated = sessionGuard.terminateLocally() {
-            if terminated.wasStreaming {
+            if terminated.wasStreaming && !cancel {
+                if wasDictation { resultId = terminated.sessionId; controlNotice = "等待电脑处理…" }
                 let totalSamples = terminated.sentFrames * AudioFrameCodec.systemMicSamplesPerFrame
                 _ = lanManager.sendControlText(
                     OutboundControlMessage.audioEnd(
@@ -418,6 +473,7 @@ public final class SystemMicController: ObservableObject {
     // MARK: - 服务端事件与断线/切换处理
 
     private func bindLanCallbacks() {
+        lanManager.onVoiceAck = { [weak self] id, error in self?.receiveAck(id,error) }
         lanManager.onServerEvent = { [weak self] event in
             guard let self else { return }
             self.handleInboundServerEvent(event)
@@ -435,6 +491,10 @@ public final class SystemMicController: ObservableObject {
     }
 
     private func handleInboundServerEvent(_ event: InboundServerEvent) {
+        if case .audioResult(let sid, _, let state, let reason, _) = event, sid == resultId {
+            resultId = nil
+            controlNotice = reason ?? "电脑处理结果：\(state)"
+        }
         let action = sessionGuard.handleServerEvent(event)
         switch action {
         case .none:
@@ -472,7 +532,7 @@ public final class SystemMicController: ObservableObject {
             lanManager.setSystemMicModeLock(false)
             let friendly = reason.contains("已有")
                 ? "\(reason)。请先在电脑端首页切换到本 iPad 后再点开始（不会自动抢占）"
-                : "电脑端拒绝开启通用麦：\(reason)"
+                : "电脑端拒绝录音：\(reason)"
             status = .notice(message: friendly, isError: true)
             diagnostics.record(category: "mic_rejected", code: "server_reject")
 
@@ -509,6 +569,8 @@ public final class SystemMicController: ObservableObject {
     internal func handleConnectionLost(reason: LanConnectionManager.ConnectionLossReason) {
         ackTimeoutTask?.cancel()
         ackTimeoutTask = nil
+        let mayResume = !dictationOnly
+        resetControl()
         let wasActive = sessionGuard.terminateLocally()
         let ownedAudioResources = (wasActive != nil) || (audioEngine != nil) || (activeArbiterToken != nil)
 
@@ -524,7 +586,7 @@ public final class SystemMicController: ObservableObject {
         guard let activeSnapshot = wasActive else { return }
 
         // B01 & B05：仅纯网络短断、开启 30s 开关且处于前台时记录票据，并保存断网前静音状态；换主机/重配/手动/撤销绝不自动恢复
-        if reason == .networkTransient,
+        if mayResume, reason == .networkTransient,
            autoResumeWithin30sEnabled,
            UIApplication.shared.applicationState == .active,
            let host = lanManager.activeHost {
@@ -630,7 +692,7 @@ public final class SystemMicController: ObservableObject {
         box: CaptureRuntimeBox,
         queue: BoundedAudioFrameQueue
     ) throws {
-        releaseLocalCaptureHardware()
+        if audioEngine != nil { releaseLocalCaptureHardware() }
 
         let audioSession = AVAudioSession.sharedInstance()
         let mode: AVAudioSession.Mode = (captureScene == .voiceChat) ? .voiceChat : .measurement
@@ -768,6 +830,8 @@ public final class SystemMicController: ObservableObject {
                     packetToSend,
                     expectedGeneration: connectionGeneration
                 )
+                guard !Task.isCancelled, self.sessionGuard.activeSessionId == sessionId,
+                      self.boundConnectionGeneration == connectionGeneration else { break }
                 if ok {
                     self.sessionGuard.recordFrameSent()
                     self.sentFrames += 1
@@ -780,7 +844,19 @@ public final class SystemMicController: ObservableObject {
         }
     }
 
+    private func resetControl() {
+        controlTimeout?.cancel()
+        pendingId = nil
+        pendingAction = nil
+        parallelToken = nil
+        controlNotice = ""
+        resultId = nil
+    }
+
     private func releaseLocalCaptureHardware() {
+        resetControl()
+        dictationOnly = false
+        backgroundProbe?.cancel()
         senderTask?.cancel()
         senderTask = nil
         frameQueue?.closeAndClear()
@@ -837,6 +913,38 @@ public final class SystemMicController: ObservableObject {
             }
         }
         notificationObservers = [intObs, routeObs]
+    }
+
+    // Only observe an existing session. Never acquire the mic or switch devices after lock.
+    private var backgroundProbe: Task<Void, Never>?
+    private var backgroundSession: String?
+
+    func noteBackground() {
+        guard case .live(_, let sid, _) = status, !dictationOnly else { return }
+        backgroundSession = sid
+        recordContinuity("background")
+        backgroundProbe?.cancel()
+        backgroundProbe = Task { @MainActor [weak self] in
+            for seconds in [5, 25, 90] {
+                try? await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
+                guard !Task.isCancelled, let self, self.sessionGuard.activeSessionId == sid else { return }
+                self.recordContinuity("probe")
+            }
+        }
+    }
+
+    func noteForeground() {
+        backgroundProbe?.cancel()
+        guard let sid = backgroundSession else { return }
+        backgroundSession = nil
+        recordContinuity(sessionGuard.activeSessionId == sid ? "foreground" : "session_lost")
+    }
+
+    private func recordContinuity(_ code: String) {
+        let running = audioEngine?.isRunning == true
+        let connected = lanManager.phase.isConnected
+        diagnostics.record(category: "mic_continuity", code: code,
+            frameStats: "engine=\(running),lan=\(connected),sent=\(sentFrames),dropped=\(droppedLocalFrames)")
     }
 
     public func refreshInputRouteLabel() {

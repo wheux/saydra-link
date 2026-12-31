@@ -60,70 +60,24 @@ final class SaydraLinkAppTests: XCTestCase {
         )
     }
 
-    private func makeSampleImage(size: CGSize = CGSize(width: 400, height: 300), color: UIColor = .red) -> UIImage {
-        let format = UIGraphicsImageRendererFormat.default()
-        format.scale = 1.0
-        format.opaque = true
-        let renderer = UIGraphicsImageRenderer(size: size, format: format)
-        return renderer.image { ctx in
-            UIColor.white.setFill()
-            ctx.fill(CGRect(origin: .zero, size: size))
-            color.setFill()
-            ctx.fill(CGRect(x: 40, y: 40, width: size.width * 0.3, height: size.height * 0.2))
-        }
-    }
-
-    private func makeTempDir(_ suffix: String) -> URL {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("SaydraAppTests_\(suffix)_\(UUID().uuidString)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }
-
-    // MARK: - 原有测试：无 GPS 元数据导出
-
-    @MainActor
-    func testExportedImageStripsGPSAndEXIFMetadata() throws {
-        let draftDir = makeTempDir("gps_draft")
-        let exportDir = makeTempDir("gps_export")
-        defer {
-            try? FileManager.default.removeItem(at: draftDir)
-            try? FileManager.default.removeItem(at: exportDir)
-        }
-
-        let store = QuestionCaptureStore(draftDirectory: draftDir, exportDirectory: exportDir)
-        store.appendImages([makeSampleImage()])
-        XCTAssertEqual(store.pages.count, 1)
-
-        let report = try store.exportSanitizedSelectedImageReport()
-        XCTAssertTrue(report.isComplete)
-        XCTAssertEqual(report.urls.count, 1)
-
-        let src = try XCTUnwrap(CGImageSourceCreateWithURL(report.urls[0] as CFURL, nil))
-        let props = (CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]) ?? [:]
-        XCTAssertNil(props[kCGImagePropertyGPSDictionary], "导出图片必须彻底去除 GPS 隐私元数据")
-    }
-
-    // MARK: - A1：主导航标签切换保活与状态不丢失
-
     @MainActor
     func testNavigationTabSwitchingPreservesAppEnvironmentState() {
         let env = AppEnvironment(autoConnectOnLaunch: false)
-        env.captureStore.supplementalQuestion = "第二问为什么受静摩擦力？"
-        env.draftStore.draftInputBuffer = "未提交草稿"
-
-        env.selectTab(.aiDraft)
-        XCTAssertEqual(env.selectedTab, .aiDraft)
-        env.selectTab(.systemMic)
-        XCTAssertEqual(env.selectedTab, .systemMic)
-        env.selectTab(.capture)
-        XCTAssertEqual(env.selectedTab, .capture)
-
-        XCTAssertEqual(env.captureStore.supplementalQuestion, "第二问为什么受静摩擦力？")
-        XCTAssertEqual(env.draftStore.draftInputBuffer, "未提交草稿")
+        let mic = env.micController
+        XCTAssertEqual(env.selectedTab, .dictation)
+        for tab in WorkspaceTab.allCases {
+            env.selectTab(tab)
+            XCTAssertTrue(env.micController === mic)
+        }
     }
-
-    // MARK: - A3：离线二维码图片识别 + 配对协议校验闭环
+    func testDictationPurposeDoesNotRequestVirtualMic() throws {
+        for dictate in [false, true] {
+            let raw = OutboundControlMessage.systemMicAudioStart(sessionId: "SESSION", dictate: dictate)
+            let data = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String:Any])
+            XCTAssertEqual(data["purpose"] as? String, dictate ? "dictate" : "system_mic")
+            XCTAssertEqual(data["sampleRate"] as? Int, 48000)
+        }
+    }
 
     func testQRCodeImageDecoderOfflineDecodingAndPairingValidation() throws {
         let qrJSON = """
@@ -201,34 +155,6 @@ final class SaydraLinkAppTests: XCTestCase {
         arbiter.release(token: micToken)
         XCTAssertEqual(arbiter.owner, .none)
     }
-
-    // MARK: - B06：去元数据导出完整性报告拦截缺页
-
-    @MainActor
-    func testExportSanitizedReportDetectsMissingFileAndBlocksSilentDrop() throws {
-        let draftDir = makeTempDir("b06_draft")
-        let exportDir = makeTempDir("b06_export")
-        defer {
-            try? FileManager.default.removeItem(at: draftDir)
-            try? FileManager.default.removeItem(at: exportDir)
-        }
-
-        let store = QuestionCaptureStore(draftDirectory: draftDir, exportDirectory: exportDir)
-        store.appendImages([makeSampleImage(color: .red), makeSampleImage(color: .blue)])
-        XCTAssertEqual(store.pages.count, 2)
-
-        // 人为删除第 2 页底层图片模拟导出失败
-        let missingFile = draftDir.appendingPathComponent(store.pages[1].originalFileName)
-        try FileManager.default.removeItem(at: missingFile)
-
-        let report = try store.exportSanitizedSelectedImageReport()
-        XCTAssertFalse(report.isComplete)
-        XCTAssertEqual(report.requestedCount, 2)
-        XCTAssertEqual(report.urls.count, 1)
-        XCTAssertEqual(report.failedPageIndices, [2])
-    }
-
-    // MARK: - B07：手动断开后回前台不擅自自动重连
 
     @MainActor
     func testManualDisconnectBlocksForegroundAutoReconnect() {
@@ -396,170 +322,5 @@ final class SaydraLinkAppTests: XCTestCase {
         XCTAssertEqual(restored.hosts.count, 2)
         XCTAssertTrue(restored.hosts.contains(where: { $0.serverId == "pc-1" }))
         XCTAssertTrue(restored.hosts.contains(where: { $0.serverId == "pc-2" }))
-    }
-
-    // MARK: - B12：本地听写尾词缓冲与轮次隔离
-
-    @MainActor
-    func testLocalSpeechDictatorTailGraceDeliveryAndStaleRoundIsolation() async {
-        let arbiter = AudioCaptureArbiter()
-        let dictator = LocalSpeechDictator(arbiter: arbiter, tailGraceNanoseconds: 250_000_000)
-
-        var delivered: [String] = []
-        guard let round1 = dictator.beginSimulatedRoundForTesting(onSegmentFinished: { delivered.append($0) }) else {
-            XCTFail("启动模拟听写轮次失败")
-            return
-        }
-
-        // 说话中途部分结果
-        dictator.handleRecognitionCallback(roundId: round1, transcript: "求第三题加速度", isFinal: false, hasError: false)
-        // 点击完成本段：进入尾词缓冲等待 isFinal
-        dictator.finishSimulatedRoundForTesting(waitForFinal: true) { delivered.append($0) }
-        XCTAssertTrue(dictator.isFinalizingTail)
-        XCTAssertEqual(delivered, [])
-
-        // 80ms 后系统识别器补齐末尾数字/单位并返回 isFinal
-        try? await Task.sleep(nanoseconds: 80_000_000)
-        dictator.handleRecognitionCallback(roundId: round1, transcript: "求第三题加速度 9.8 米每二次方秒", isFinal: true, hasError: false)
-
-        XCTAssertEqual(delivered, ["求第三题加速度 9.8 米每二次方秒"])
-        XCTAssertEqual(arbiter.owner, .none)
-
-        // 开启第 2 轮，验证第 1 轮迟到回调绝不污染第 2 轮
-        guard let round2 = dictator.beginSimulatedRoundForTesting(onSegmentFinished: { delivered.append($0) }) else {
-            XCTFail("启动第 2 轮失败")
-            return
-        }
-        dictator.handleRecognitionCallback(roundId: round1, transcript: "旧轮迟到垃圾文本", isFinal: true, hasError: false)
-        XCTAssertEqual(dictator.liveTranscript, "")
-        XCTAssertTrue(dictator.isListening)
-        dictator.handleRecognitionCallback(roundId: round2, transcript: "第二轮正常内容", isFinal: true, hasError: false)
-        XCTAssertEqual(delivered.last, "第二轮正常内容")
-    }
-
-    // MARK: - B14：旋转 90° 同步保持裁剪框与 Pencil 笔迹几何对齐
-
-    @MainActor
-    func testRotate90ClockwiseTransformsCropRectAndPencilDrawingRoundTrip() throws {
-        let draftDir = makeTempDir("b14_draft")
-        let exportDir = makeTempDir("b14_export")
-        defer {
-            try? FileManager.default.removeItem(at: draftDir)
-            try? FileManager.default.removeItem(at: exportDir)
-        }
-
-        let store = QuestionCaptureStore(draftDirectory: draftDir, exportDirectory: exportDir)
-        store.appendImages([makeSampleImage(size: CGSize(width: 400, height: 200))])
-
-        let initialCrop = NormalizedCropRect(x: 0.10, y: 0.20, width: 0.30, height: 0.40)
-        store.updateActivePageCropBox(initialCrop)
-
-        // 构造一条从 (50, 40) 到 (150, 40) 的 Apple Pencil 矢量笔迹
-        let p0 = PKStrokePoint(location: CGPoint(x: 50, y: 40), timeOffset: 0, size: CGSize(width: 4, height: 4), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
-        let p1 = PKStrokePoint(location: CGPoint(x: 150, y: 40), timeOffset: 0.1, size: CGSize(width: 4, height: 4), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
-        let path = PKStrokePath(controlPoints: [p0, p1], creationDate: Date())
-        let stroke = PKStroke(ink: PKInk(.pen, color: .red), path: path)
-        let initialDrawing = PKDrawing(strokes: [stroke])
-        store.updateActivePagePencilDrawing(initialDrawing.dataRepresentation())
-
-        // 旋转 1 次：裁剪框不丢失且精确旋转
-        store.rotateActivePageClockwise()
-        let rotatedCrop = try XCTUnwrap(store.activePage?.cropRect)
-        XCTAssertEqual(rotatedCrop.x, 0.40, accuracy: 0.001)
-        XCTAssertEqual(rotatedCrop.y, 0.10, accuracy: 0.001)
-        XCTAssertEqual(rotatedCrop.width, 0.40, accuracy: 0.001)
-        XCTAssertEqual(rotatedCrop.height, 0.30, accuracy: 0.001)
-
-        // 旋转后笔迹起点 (50, 40) -> (160, 50)，终点 (150, 40) -> (160, 150)（PencilKit 通过 stroke.transform 表达几何变换）
-        let rotatedDrawingData = try XCTUnwrap(store.activePage?.pencilDrawingData)
-        let rotatedDrawing = try PKDrawing(data: rotatedDrawingData)
-        let rotatedStroke = try XCTUnwrap(rotatedDrawing.strokes.first)
-        let firstPoint = try XCTUnwrap(rotatedStroke.path.first?.location.applying(rotatedStroke.transform))
-        XCTAssertEqual(firstPoint.x, 160, accuracy: 1.5)
-        XCTAssertEqual(firstPoint.y, 50, accuracy: 1.5)
-        XCTAssertEqual(rotatedDrawing.bounds.midX, 160, accuracy: 3.0)
-        XCTAssertEqual(rotatedDrawing.bounds.midY, 100, accuracy: 3.0)
-
-        // 再旋转 3 次回到 360°，裁剪框与笔迹起点精确还原
-        store.rotateActivePageClockwise()
-        store.rotateActivePageClockwise()
-        store.rotateActivePageClockwise()
-
-        let finalCrop = try XCTUnwrap(store.activePage?.cropRect)
-        XCTAssertEqual(finalCrop.x, initialCrop.x, accuracy: 0.001)
-        XCTAssertEqual(finalCrop.y, initialCrop.y, accuracy: 0.001)
-        XCTAssertEqual(finalCrop.width, initialCrop.width, accuracy: 0.001)
-        XCTAssertEqual(finalCrop.height, initialCrop.height, accuracy: 0.001)
-
-        let finalDrawing = try PKDrawing(data: try XCTUnwrap(store.activePage?.pencilDrawingData))
-        let finalStroke = try XCTUnwrap(finalDrawing.strokes.first)
-        let restoredStart = try XCTUnwrap(finalStroke.path.first?.location.applying(finalStroke.transform))
-        XCTAssertEqual(restoredStart.x, 50, accuracy: 1.5)
-        XCTAssertEqual(restoredStart.y, 40, accuracy: 1.5)
-    }
-
-    // MARK: - B15：AI 草稿输入缓冲、旧版 JSON 兼容及分享编辑文本同步持久化
-
-    @MainActor
-    func testPersistenceOfDraftInputBufferLegacyCompatAndSharePreviewText() throws {
-        let dir = makeTempDir("b15_persist")
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        // 1. 测试旧版纯 DraftWorkspaceModel JSON 向后兼容恢复
-        let draftFile = dir.appendingPathComponent("ai_draft_v1.json")
-        var legacy = DraftWorkspaceModel()
-        legacy.appendSegment(text: "旧版已保存片段", role: .requirement)
-        let legacyData = try JSONEncoder().encode(legacy)
-        try legacyData.write(to: draftFile)
-
-        let store1 = DraftWorkspaceStore(storageURL: draftFile)
-        XCTAssertEqual(store1.model.segments.count, 1)
-        XCTAssertEqual(store1.model.segments.first?.text, "旧版已保存片段")
-
-        // 2. 写入未提交输入缓冲与角色标签并同步落盘
-        store1.currentRole = .constraint
-        store1.draftInputBuffer = "尚未点击加入片段的缓冲草稿"
-        store1.flushSaveNow()
-
-        let store2 = DraftWorkspaceStore(storageURL: draftFile)
-        XCTAssertEqual(store2.currentRole, .constraint)
-        XCTAssertEqual(store2.draftInputBuffer, "尚未点击加入片段的缓冲草稿")
-
-        // 3. 测试拍题分享确认弹窗手改文本持久化
-        let capDir = dir.appendingPathComponent("capture", isDirectory: true)
-        let expDir = dir.appendingPathComponent("export", isDirectory: true)
-        let cap1 = QuestionCaptureStore(draftDirectory: capDir, exportDirectory: expDir)
-        cap1.customSharePreviewText = "分享前最终微调文本（不可丢失）"
-        cap1.flushSaveNow()
-
-        let cap2 = QuestionCaptureStore(draftDirectory: capDir, exportDirectory: expDir)
-        XCTAssertEqual(cap2.customSharePreviewText, "分享前最终微调文本（不可丢失）")
-        XCTAssertEqual(cap2.effectiveSharePreviewText, "分享前最终微调文本（不可丢失）")
-    }
-
-    // MARK: - B17：重拍多页返回剩余页面不静默丢弃
-
-    @MainActor
-    func testRetakeWithMultipleImagesReturnsExtraPagesForUserPrompt() {
-        let draftDir = makeTempDir("b17_draft")
-        let exportDir = makeTempDir("b17_export")
-        defer {
-            try? FileManager.default.removeItem(at: draftDir)
-            try? FileManager.default.removeItem(at: exportDir)
-        }
-
-        let store = QuestionCaptureStore(draftDirectory: draftDir, exportDirectory: exportDir)
-        store.appendImages([makeSampleImage(color: .red)])
-        let originalId = store.pages[0].id
-        let originalRevision = store.pages[0].editRevision
-
-        let extras = store.appendImages(
-            [makeSampleImage(color: .green), makeSampleImage(color: .blue), makeSampleImage(color: .orange)],
-            replacePageId: originalId
-        )
-        XCTAssertEqual(store.pages.count, 1)
-        XCTAssertEqual(store.pages[0].id, originalId)
-        XCTAssertEqual(store.pages[0].editRevision, originalRevision + 1)
-        XCTAssertEqual(extras.count, 2, "重拍返回多页时必须把剩余页面返回给 UI 询问是否追加，绝不静默丢弃")
     }
 }

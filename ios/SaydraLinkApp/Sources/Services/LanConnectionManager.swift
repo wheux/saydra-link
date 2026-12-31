@@ -50,6 +50,7 @@ public final class LanConnectionManager: ObservableObject {
     @Published public var lastKeychainErrorMessage: String?
 
     /// 供 `SystemMicController` 订阅服务端入站事件与断线通知
+    var onVoiceAck: ((String, String) -> Void)?
     public var onServerEvent: ((InboundServerEvent) -> Void)?
     public var onConnectionLost: ((ConnectionLossReason) -> Void)?
     public var onReconnectedAuthenticated: ((PairedHostCredential, ServerHelloState) -> Void)?
@@ -495,6 +496,7 @@ public final class LanConnectionManager: ObservableObject {
         )
 
         let config = URLSessionConfiguration.ephemeral
+        config.networkServiceType = .voice
         config.timeoutIntervalForRequest = 10
         config.httpShouldSetCookies = false
         config.urlCache = nil
@@ -574,8 +576,13 @@ public final class LanConnectionManager: ObservableObject {
     }
 
     private func processInboundText(_ rawText: String, target: PairedHostCredential, generation: UInt64) {
-        guard generation == connectionGeneration,
-              let event = InboundServerEvent.parse(rawText: rawText, fallbackHost: target, strictHello: true) else {
+        guard generation == connectionGeneration else { return }
+        if phase.isConnected, let ack = try? JSONDecoder().decode([String:String].self, from: Data(rawText.utf8)),
+           ack["type"] == "voice.ack", let id = ack["id"], let error = ack["error"] {
+            onVoiceAck?(id,error)
+            return
+        }
+        guard let event = InboundServerEvent.parse(rawText: rawText, fallbackHost: target, strictHello: true) else {
             return
         }
 

@@ -253,7 +253,7 @@ public struct SettingsSheetView: View {
             }
 
             if lanManager.pairedHosts.isEmpty {
-                Text("当前没有已保存的电脑授权。拒绝局域网权限或未配对电脑时，仍可完整使用本地拍题与系统分享。")
+                Text("当前没有已保存的电脑授权。请允许局域网访问并完成配对。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
@@ -365,9 +365,8 @@ public struct SettingsSheetView: View {
 
     private var privacySummarySection: some View {
         Section("权限与隐私边界") {
-            Text("• 拍题图片仅存本机沙盒并排除云备份；通过分享面板或导出文件时自动重新编码剥离 GPS 与 EXIF 拍摄信息。")
+            Text("• 听写录音发送给配对电脑，识别和润色遵循电脑端设置。")
             Text("• 配对令牌仅存于本机 Keychain（ThisDeviceOnly），不在日志、剪贴板或截图中暴露。")
-            Text("• 电脑公式 OCR 仅在你在拍题页主动点选并确认弹窗后按页发送，默认绝不调用。")
         }
         .font(.caption)
         .foregroundStyle(.secondary)
