@@ -1,7 +1,7 @@
 {
   "name": "saydra-link",
   "productName": "Saydra Link",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "description": "Saydra Link v0.5.0：万能剪贴板、学科语音输入模式、三链路智能语音整理与跨设备互传",
   "private": true,
   "type": "module",

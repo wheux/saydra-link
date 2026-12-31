@@ -473,14 +473,15 @@ class AppController(context: Context) {
                 val tid = cmd.triggerId
                 when (cmd.action) {
                     "start" -> {
-                        if (_state.value.mode != AppMode.MIC) {
-                            val detail = "手机当前处于「${_state.value.mode.shortLabel}」模式，请切回「听写」模式后再用电脑快捷键触发"
-                            lan.sendRemoteAck(tid, "start", false, "wrong_mode", detail)
-                            _state.update { it.copy(micBanner = detail) }
+                        if (_state.value.sysMicStreaming) {
+                            // 电脑端 v0.5.3+ 已在本地并行分流通用麦 PCM 音频流，无需抢占手机麦克风；仅兼容旧电脑端做明确提示
+                            val detail = "手机通用麦正在推流中，请升级电脑端到 v0.5.3+ 即可与听写无缝并行（无需切换模式）"
+                            lan.sendRemoteAck(tid, "start", false, "vmic_streaming", detail)
+                            _state.update { it.copy(sysMicBanner = detail) }
                             return@collect
                         }
                         if (!isAppForegrounded) {
-                            val detail = "手机 Saydra Link 当前在后台或锁屏状态，受 Android 系统后台录音限制无法远程启动听写，请点亮并切回前台"
+                            val detail = "手机 Saydra Link 当前在后台或锁屏状态，受 Android 系统后台录音限制无法远程启动听写，请点亮并切回前台（或开启「通用麦」后台持续供音后即可锁屏并行听写）"
                             lan.sendRemoteAck(tid, "start", false, "background_restricted", detail)
                             return@collect
                         }
@@ -797,9 +798,14 @@ class AppController(context: Context) {
     }
 
     fun startMicRecording(triggerId: String? = null) {
-        if (_state.value.mode != AppMode.MIC) {
-            if (!triggerId.isNullOrBlank()) {
-                lan.sendRemoteAck(triggerId, "start", false, "wrong_mode", "手机当前不在「听写」模式")
+        val isRemote = !triggerId.isNullOrBlank()
+        // 手动点击按钮仅限「听写」页；电脑快捷键远程触发在「通用麦待机」或「传文字」等非推流页面也可直接响应，无需手工切模式
+        if (!isRemote && _state.value.mode != AppMode.MIC) {
+            return
+        }
+        if (_state.value.sysMicStreaming) {
+            if (isRemote) {
+                lan.sendRemoteAck(triggerId!!, "start", false, "vmic_streaming", "通用麦推流中请由电脑端直接并行分流听写")
             }
             return
         }
@@ -986,7 +992,7 @@ class AppController(context: Context) {
         _state.update {
             it.copy(
                 sysMicStreaming = true,
-                sysMicBanner = "正在持续供音给其他 Windows 程序（不触发 Saydra 识别与粘贴；锁屏可从通知栏停止）"
+                sysMicBanner = "正在持续供音给其他 Windows 程序（可直接按电脑 Alt / 鼠标侧键并行触发听写，无需切换模式；锁屏可从通知栏停止）"
             )
         }
     }

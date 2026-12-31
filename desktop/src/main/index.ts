@@ -371,6 +371,21 @@ let universalClipboard: UniversalClipboardController | null = null
 let lastSpeechSnapshot: SpeechResultSnapshot | null = null
 let lastPastedTextForUndo = ''
 
+// 通用麦与听写并行分流（Tee）状态：仅在用户主动按下听写快捷键期间短暂挂载，松开即摘除，绝不中断通用麦音频流
+interface ParallelSystemMicTap {
+  sessionId: string
+  mode: DictationMode
+  startedAt: number
+  firstCaptionMs: number | null
+  chunks: Float32Array[]
+  totalSamples: number
+  voicedMs: number
+  peakRms: number
+  targetFocus: Awaited<ReturnType<typeof focusInfo>>
+  focusReady: Promise<void>
+}
+let parallelTap: ParallelSystemMicTap | null = null
+
 function publishSpeechSnapshot(snap: SpeechResultSnapshot | null): void {
   lastSpeechSnapshot = snap
   getHub()?.webContents.send(SPEECH_IPC.resultChanged, snap)
@@ -466,6 +481,9 @@ function inferPairedVirtualInputLabel(sinkLabel: string, inputs: VirtualAudioDev
 }
 
 function stopSystemMicOutput(): void {
+  if (parallelTap) {
+    cancelParallelSystemMicDictation('通用麦已停止，并行听写已中止')
+  }
   const wasStreaming = virtualMicState.streaming || activeSystemMicSessionId !== null
   activeSystemMicSessionId = null
   virtualMicState = {
@@ -477,6 +495,331 @@ function stopSystemMicOutput(): void {
     bar?.webContents.send(LAN_IPC.vmicStop)
     broadcastLanStatus()
     notifyUpdaterActivityIdle()
+  }
+}
+
+function startParallelSystemMicDictation(m: DictationMode): boolean {
+  if (busy || phoneSessionId || parallelTap) {
+    lastShortcutFailure = '正在处理上一条语音，请稍候'
+    return false
+  }
+  const problem = SELFTEST_ASR_ONLY ? null : setupProblem()
+  if (problem) {
+    lastShortcutFailure = problem
+    showAlert({
+      id: 'setup',
+      title: '还不能开始',
+      description: problem,
+      actions: [{ label: '打开设置', action: 'open-settings', primary: true }]
+    })
+    openHub('welcome')
+    return false
+  }
+  if (m === 'translate' && !getTranslateTarget()) {
+    noLanguageAlert()
+    return false
+  }
+
+  void finishTracking()
+  activeInputSource = 'phone-audio'
+  localRecordingLifecycle = 'recording'
+  mode = m
+  handsFree = false
+  selection = null
+  const startedAt = Date.now()
+  recordStartedAt = startedAt
+  const seq = ++recordingSeq
+  scheduleMute(seq)
+  if (m === 'ask') beginAsk(true)
+
+  const tap: ParallelSystemMicTap = {
+    sessionId: `parallel-${randomUUID()}`,
+    mode: m,
+    startedAt,
+    firstCaptionMs: null,
+    chunks: [],
+    totalSamples: 0,
+    voicedMs: 0,
+    peakRms: 0,
+    targetFocus: null,
+    focusReady: Promise.resolve()
+  }
+  tap.focusReady = focusInfo(PASTE_CHECK_CHARS)
+    .then((info) => {
+      tap.targetFocus = info
+      inputBefore = Promise.resolve(info?.before ?? null)
+    })
+    .catch(() => {
+      tap.targetFocus = null
+      inputBefore = Promise.resolve(null)
+    })
+  parallelTap = tap
+
+  ctx = null
+  void getFocusContext().then((c) => {
+    ctx = c
+    if (c?.appName) cachedFrontAppName = c.appName
+  })
+
+  loopDelay.reset()
+  warmUpConnections()
+  bar.webContents.send(IPC.clearAlert, null)
+  bar.webContents.send(IPC.liveText, { settled: '', tail: '' })
+  placeBar(bar)
+  raiseBar(bar)
+  setView(recordingView('phone-audio'))
+
+  startAudioStream(
+    (settled, tail) => {
+      if (tap.firstCaptionMs === null && (settled || tail)) {
+        tap.firstCaptionMs = Date.now() - tap.startedAt
+      }
+    },
+    getCloudRefineEnabled()
+  )
+  return true
+}
+
+function cancelParallelSystemMicDictation(notice?: string): void {
+  const tap = parallelTap
+  parallelTap = null
+  if (!tap) return
+  localRecordingLifecycle = 'idle'
+  cancelledJob = null
+  stopLivePreview(false)
+  abortBailianStream()
+  void restoreAudio()
+  activeInputSource = 'local'
+  setView({ kind: 'idle' })
+  if (keys.phase !== 'idle') {
+    queueMicrotask(() => {
+      if (keys.phase !== 'idle') keys.click('cancel')
+    })
+  }
+  if (notice) {
+    showAlert({ id: 'parallel-cancel', title: notice, autoHideMs: 3000 })
+  } else if (Date.now() - tap.startedAt >= UNDO_CANCEL_AFTER_MS) {
+    showAlert({
+      id: 'cancelled',
+      title: '转录已取消',
+      autoHideMs: 3000
+    })
+  }
+}
+
+async function stopParallelSystemMicDictation(): Promise<void> {
+  const tap = parallelTap
+  parallelTap = null
+  if (!tap) return
+  await tap.focusReady
+  const pcm = new Float32Array(tap.totalSamples)
+  let off = 0
+  for (const chunk of tap.chunks) {
+    pcm.set(chunk, off)
+    off += chunk.length
+  }
+  const finished: FinishedPhoneAudio = {
+    sessionId: tap.sessionId,
+    purpose: 'dictate',
+    refine: getCloudRefineEnabled() ? 'ai' : 'raw',
+    pcm,
+    receivedFrames: tap.chunks.length,
+    droppedFrames: 0,
+    duplicateFrames: 0,
+    startedAt: tap.startedAt,
+    recordMs: Date.now() - tap.startedAt,
+    voicedMs: tap.voicedMs,
+    peakRms: tap.peakRms
+  }
+  await finishPhoneDictationAudio(finished, tap.targetFocus, tap.firstCaptionMs, tap.mode, false)
+}
+
+async function finishPhoneDictationAudio(
+  finished: FinishedPhoneAudio,
+  capturedFocus: Awaited<ReturnType<typeof focusInfo>>,
+  firstCaptionMs: number | null,
+  dictMode: DictationMode,
+  notifyRemoteFsm: boolean
+): Promise<AudioResultPayload> {
+  const stopAt = Date.now()
+  const sid = finished.sessionId
+
+  busy = true
+  if (notifyRemoteFsm) remoteFsm.onRecognizing(sid)
+  else localRecordingLifecycle = 'recognizing'
+  stopLivePreview(true)
+  const jobLive = lastLive
+  lastLive = null
+  const jobBailian = bailianStream
+  bailianStream = null
+  void restoreAudio()
+  setView(processingView(dictMode, 'phone-audio'))
+
+  try {
+    if (finished.voicedMs < MIN_VOICED_MS || finished.pcm.length < MIN_TAIL_SAMPLES) {
+      jobBailian?.abort()
+      setView({ kind: 'idle' })
+      showAlert({ title: '没有检测到语音', description: '手机麦克风未输入有效语音内容。', autoHideMs: 2500 })
+      return { type: 'audio.result', sessionId: sid, status: 'empty', reason: 'no_speech' }
+    }
+
+    const engine = getAsrEngine()
+    // 仅在用户显式选用云端文件上传型 ASR（Groq / 硅基流动）时在内存中封装 WAV，绝不写盘
+    const memAudio =
+      engine === 'groq' || engine === 'siliconflow' ? encodeWav16kMono(finished.pcm) : new ArrayBuffer(0)
+
+    const job: Job = {
+      id: randomUUID(),
+      createdAt: Date.now(),
+      audio: memAudio,
+      mimeType: 'audio/wav',
+      pcm: finished.pcm,
+      pcmSource: 'tap',
+      ctx,
+      mode: dictMode,
+      recordMs: finished.recordMs,
+      voice: { voicedMs: finished.voicedMs, peakRms: finished.peakRms, micOpenMs: 0 },
+      inputBefore,
+      stoppedAt: stopAt,
+      stopMs: 0,
+      live: jobLive,
+      bailian: jobBailian,
+      skipSaveAudio: true
+    }
+
+    const tAsr = performance.now()
+    const rec = await recognize(job)
+    const transcribeMs = performance.now() - tAsr
+    if (!rec.raw) {
+      setView({ kind: 'idle' })
+      showAlert({ title: '没有检测到语音', description: '请靠近手机麦克风再说一次。', autoHideMs: 2500 })
+      return { type: 'audio.result', sessionId: sid, status: 'empty', reason: 'empty_transcript' }
+    }
+    if (isFillerOnly(rec.raw, job.ctx?.scene ?? 'other')) {
+      setView({ kind: 'idle' })
+      showAlert({ title: '只听到了语气词', description: '这次没有输入任何内容。', autoHideMs: 2500 })
+      return { type: 'audio.result', sessionId: sid, status: 'empty', reason: 'filler_only' }
+    }
+
+    const preparedPaste = preparePaste()
+    const tRef = performance.now()
+    if (notifyRemoteFsm) remoteFsm.onPolishing()
+    else localRecordingLifecycle = 'polishing'
+    const dictRes = await refineDictation(job, rec, finished.refine, 'phone_mic')
+    const out = dictRes.out
+    const refineMs = performance.now() - tRef
+    const wasRefined = finished.refine === 'ai' && Boolean(out.model) && !out.fallback
+    const refineFallback =
+      finished.refine === 'ai' && !wasRefined
+        ? out.fallback || 'AI 整理未启用或失败，已输出本地转换结果'
+        : null
+
+    if (dictRes.command) {
+      const cmdMsg = handleVoiceCommandAction(dictRes.command)
+      setView({ kind: 'idle' })
+      showAlert({ id: 'voice-cmd', title: cmdMsg, autoHideMs: 2500 })
+      return {
+        type: 'audio.result',
+        sessionId: sid,
+        purpose: 'dictate',
+        status: 'pasted',
+        text: cmdMsg,
+        refined: false,
+        timings: { firstCaptionMs, stopToFinalMs: Date.now() - stopAt }
+      }
+    }
+
+    // 粘贴前严格校验焦点：焦点切换或目标不可编辑时绝不执行 Ctrl+V，改为展示全文与手动复制
+    const currentFocus = await focusInfo(PASTE_CHECK_CHARS)
+    const guard = verifyTargetFocus('audio', capturedFocus, currentFocus)
+    const stopToFinalMs = Date.now() - stopAt
+
+    let status: 'pasted' | 'manual_copy' = 'pasted'
+    if (dictRes.snapshot.pendingConfirm) {
+      status = 'manual_copy'
+      setView({ kind: 'idle' })
+      manualCopyAlert(out.text, '已开启「确认后输入」', '请在电脑端主页对比预览并确认粘贴，或点击下方直接复制。')
+    } else if (!guard.allowed) {
+      status = 'manual_copy'
+      setView({ kind: 'idle' })
+      const title =
+        guard.reason === 'no_captured_target'
+          ? '录音开始时未锁定输入框 · 请手动复制'
+          : guard.reason === 'unverifiable_target'
+            ? '无法确认仍是原输入框 · 请手动复制'
+            : guard.reason === 'focus_changed'
+              ? '目标输入框已切换 · 请手动复制'
+              : '当前焦点不可编辑 · 请手动复制'
+      manualCopyAlert(out.text, title, guard.detail)
+    } else {
+      const seq = recordingSeq
+      const checkMissed = getPasteMissedAlert()
+      let keySeqAtPaste = userKeySeq
+      await pasteText(out.text, {
+        prepared: preparedPaste,
+        before: checkMissed
+          ? () => {
+              keySeqAtPaste = userKeySeq
+              return Promise.resolve(currentFocus)
+            }
+          : undefined,
+        landed: checkMissed ? (was) => checkPaste(was, out.text, keySeqAtPaste) : undefined,
+        onSettled: (landed) => {
+          if (seq !== recordingSeq) return
+          if (landed === false && getPasteMissedAlert()) pasteMissedAlert(out.text)
+          else void trackPaste(out.text)
+        }
+      })
+      setView({ kind: 'done', source: 'phone-audio' })
+    }
+
+    if (keepHistory()) {
+      try {
+        getDb().saveHistory({
+          ...baseRow(job, null),
+          status: 'ok',
+          rawText: rec.raw,
+          refinedText: out.text,
+          asrEngine: rec.engine,
+          model: out.model,
+          transcribeMs: Math.round(transcribeMs),
+          refineMs: Math.round(refineMs),
+          error: null,
+          selectedText: null,
+          askResult: null
+        })
+        notifyHub('history')
+      } catch (e) {
+        console.warn('phone history write failed', e)
+      }
+    }
+
+    return {
+      type: 'audio.result',
+      sessionId: sid,
+      purpose: 'dictate',
+      status,
+      text: out.text,
+      refined: wasRefined,
+      refineFallback,
+      reason: guard.allowed ? null : (guard.reason ?? 'not_editable'),
+      timings: { firstCaptionMs, stopToFinalMs }
+    }
+  } catch (err) {
+    setView({ kind: 'error' })
+    const { title, description } = alertFor(err)
+    showAlert({ id: 'dictation-error', title, description, autoHideMs: 5000 })
+    return {
+      type: 'audio.result',
+      sessionId: sid,
+      status: 'error',
+      reason: err instanceof Error ? err.message : String(err)
+    }
+  } finally {
+    busy = false
+    activeInputSource = 'local'
+    if (notifyRemoteFsm) remoteFsm.onCompleted()
+    else localRecordingLifecycle = 'idle'
   }
 }
 
@@ -1553,7 +1896,8 @@ const keyHandlers: DictationKeyHandlers = {
   onAction: (action) => {
     switch (action) {
       case 'cancelRecording':
-        if (remoteFsm.isActive()) remoteFsm.requestCancel('shortcut_cancel')
+        if (parallelTap) cancelParallelSystemMicDictation()
+        else if (remoteFsm.isActive()) remoteFsm.requestCancel('shortcut_cancel')
         else if (keys.phase !== 'idle') keys.click('cancel')
         else cancelProcessing()
         return
@@ -1584,9 +1928,14 @@ const keyHandlers: DictationKeyHandlers = {
     }
   },
   onStart: (m) => {
-    // 关键 Bug 修复：当麦克风设为「手机麦克风（局域网）」时，绝不再调用 refuseStart() 破坏键鼠状态机！
-    // 改由 10 态 remoteFsm 统一发远程启动指令并等待手机 remote.ack；绝不自动切换回蓝牙耳机麦克风。
+    // 关键能力：当麦克风设为「手机麦克风（局域网）」时：
+    // 1. 若手机「通用麦克风」正在推流，直接在电脑端 0ms 并行分流（Tee）音频给听写引擎，绝不中断通用麦，锁屏也可用！
+    // 2. 若通用麦未在推流，改由 10 态 remoteFsm 发远程启动指令并等待手机 remote.ack；绝不自动回退蓝牙耳机麦克风。
     if (!SELFTEST_WAV && getMicrophoneId() === PHONE_MIC_ID) {
+      if (virtualMicState.streaming && activeSystemMicSessionId) {
+        if (!startParallelSystemMicDictation(m)) return refuseStart()
+        return
+      }
       const started = remoteFsm.requestStart()
       if (!started.ok) {
         lastShortcutFailure = started.reason || '手机远程启动失败'
@@ -1649,14 +1998,19 @@ const keyHandlers: DictationKeyHandlers = {
       return keys.click('cancel')
     }
     mode = m
+    if (parallelTap) parallelTap.mode = m
     if (m === 'ask' && !selection) beginAsk(false)
-    setView(recordingView())
+    setView(recordingView(parallelTap ? 'phone-audio' : 'local'))
   },
   onHandsFree: () => {
     handsFree = true
-    if (!remoteFsm.isActive()) setView(recordingView())
+    if (!remoteFsm.isActive()) setView(recordingView(parallelTap ? 'phone-audio' : 'local'))
   },
   onStop: () => {
+    if (!SELFTEST_WAV && parallelTap) {
+      void stopParallelSystemMicDictation()
+      return
+    }
     if (!SELFTEST_WAV && (remoteFsm.isActive() || getMicrophoneId() === PHONE_MIC_ID)) {
       remoteFsm.requestStop()
       return
@@ -1677,6 +2031,10 @@ const keyHandlers: DictationKeyHandlers = {
   },
   onCancelProcessing: cancelProcessing,
   onCancel: () => {
+    if (!SELFTEST_WAV && parallelTap) {
+      cancelParallelSystemMicDictation()
+      return
+    }
     if (!SELFTEST_WAV && (remoteFsm.isActive() || getMicrophoneId() === PHONE_MIC_ID)) {
       remoteFsm.requestCancel('pc_cancel')
       return
@@ -2992,7 +3350,21 @@ function startLanBridge(): void {
       onAudioPcm: (sessionId, purpose, samples) => {
         if (purpose === 'system_mic') {
           if (sessionId !== activeSystemMicSessionId) return
+          // 1. 通用麦原始音频持续无损直通给虚拟播放端（如 CABLE Input），永不中断
           bar?.webContents.send(LAN_IPC.vmicPcm, samples)
+          // 2. 仅当用户主动按下听写快捷键挂载了 parallelTap 时，才并行拷贝一份给听写识别引擎
+          if (parallelTap) {
+            const copy = new Float32Array(samples)
+            parallelTap.chunks.push(copy)
+            parallelTap.totalSamples += copy.length
+            let sumSq = 0
+            for (let i = 0; i < copy.length; i++) sumSq += copy[i] * copy[i]
+            const rms = copy.length ? Math.sqrt(sumSq / copy.length) : 0
+            if (rms > parallelTap.peakRms) parallelTap.peakRms = rms
+            if (rms >= 0.008) parallelTap.voicedMs += (copy.length / 16_000) * 1000
+            live?.push(copy)
+            bailianStream?.push(copy)
+          }
           return
         }
         if (sessionId !== phoneSessionId) return
@@ -3010,188 +3382,12 @@ function startLanBridge(): void {
             status: 'stopped'
           }
         }
-        const stopAt = Date.now()
-        const firstCaptionMs = phoneFirstCaptionMs
         const capturedFocus = phoneTargetFocus
-        const sid = finished.sessionId
+        const firstCaptionMs = phoneFirstCaptionMs
         phoneSessionId = null
         phoneTargetFocus = null
         phoneFirstCaptionMs = null
-
-        busy = true
-        remoteFsm.onRecognizing(sid)
-        stopLivePreview(true)
-        const jobLive = lastLive
-        lastLive = null
-        const jobBailian = bailianStream
-        bailianStream = null
-        void restoreAudio()
-        setView(processingView('dictate', 'phone-audio'))
-
-        try {
-          if (finished.voicedMs < MIN_VOICED_MS || finished.pcm.length < MIN_TAIL_SAMPLES) {
-            jobBailian?.abort()
-            setView({ kind: 'idle' })
-            showAlert({ title: '没有检测到语音', description: '手机麦克风未输入有效语音内容。', autoHideMs: 2500 })
-            return { type: 'audio.result', sessionId: sid, status: 'empty', reason: 'no_speech' }
-          }
-
-          const engine = getAsrEngine()
-          // 仅在用户显式选用云端文件上传型 ASR（Groq / 硅基流动）时在内存中封装 WAV，绝不写盘
-          const memAudio =
-            engine === 'groq' || engine === 'siliconflow' ? encodeWav16kMono(finished.pcm) : new ArrayBuffer(0)
-
-          const job: Job = {
-            id: randomUUID(),
-            createdAt: Date.now(),
-            audio: memAudio,
-            mimeType: 'audio/wav',
-            pcm: finished.pcm,
-            pcmSource: 'tap',
-            ctx,
-            mode: 'dictate',
-            recordMs: finished.recordMs,
-            voice: { voicedMs: finished.voicedMs, peakRms: finished.peakRms, micOpenMs: 0 },
-            inputBefore,
-            stoppedAt: stopAt,
-            stopMs: 0,
-            live: jobLive,
-            bailian: jobBailian,
-            skipSaveAudio: true
-          }
-
-          const tAsr = performance.now()
-          const rec = await recognize(job)
-          const transcribeMs = performance.now() - tAsr
-          if (!rec.raw) {
-            setView({ kind: 'idle' })
-            showAlert({ title: '没有检测到语音', description: '请靠近手机麦克风再说一次。', autoHideMs: 2500 })
-            return { type: 'audio.result', sessionId: sid, status: 'empty', reason: 'empty_transcript' }
-          }
-          if (isFillerOnly(rec.raw, job.ctx?.scene ?? 'other')) {
-            setView({ kind: 'idle' })
-            showAlert({ title: '只听到了语气词', description: '这次没有输入任何内容。', autoHideMs: 2500 })
-            return { type: 'audio.result', sessionId: sid, status: 'empty', reason: 'filler_only' }
-          }
-
-          const preparedPaste = preparePaste()
-          const tRef = performance.now()
-          remoteFsm.onPolishing()
-          const dictRes = await refineDictation(job, rec, finished.refine, 'phone_mic')
-          const out = dictRes.out
-          const refineMs = performance.now() - tRef
-          const wasRefined = finished.refine === 'ai' && Boolean(out.model) && !out.fallback
-          const refineFallback =
-            finished.refine === 'ai' && !wasRefined
-              ? out.fallback || 'AI 整理未启用或失败，已输出本地转换结果'
-              : null
-
-          if (dictRes.command) {
-            const cmdMsg = handleVoiceCommandAction(dictRes.command)
-            setView({ kind: 'idle' })
-            showAlert({ id: 'voice-cmd', title: cmdMsg, autoHideMs: 2500 })
-            return {
-              type: 'audio.result',
-              sessionId: sid,
-              purpose: 'dictate',
-              status: 'pasted',
-              text: cmdMsg,
-              refined: false,
-              timings: { firstCaptionMs, stopToFinalMs: Date.now() - stopAt }
-            }
-          }
-
-          // 粘贴前严格校验焦点：焦点切换或目标不可编辑时绝不执行 Ctrl+V，改为展示全文与手动复制
-          const currentFocus = await focusInfo(PASTE_CHECK_CHARS)
-          const guard = verifyTargetFocus('audio', capturedFocus, currentFocus)
-          const stopToFinalMs = Date.now() - stopAt
-
-          let status: 'pasted' | 'manual_copy' = 'pasted'
-          if (dictRes.snapshot.pendingConfirm) {
-            status = 'manual_copy'
-            setView({ kind: 'idle' })
-            manualCopyAlert(out.text, '已开启「确认后输入」', '请在电脑端主页对比预览并确认粘贴，或点击下方直接复制。')
-          } else if (!guard.allowed) {
-            status = 'manual_copy'
-            setView({ kind: 'idle' })
-            const title =
-              guard.reason === 'no_captured_target'
-                ? '录音开始时未锁定输入框 · 请手动复制'
-                : guard.reason === 'unverifiable_target'
-                  ? '无法确认仍是原输入框 · 请手动复制'
-                  : guard.reason === 'focus_changed'
-                    ? '目标输入框已切换 · 请手动复制'
-                    : '当前焦点不可编辑 · 请手动复制'
-            manualCopyAlert(out.text, title, guard.detail)
-          } else {
-            const seq = recordingSeq
-            const checkMissed = getPasteMissedAlert()
-            let keySeqAtPaste = userKeySeq
-            await pasteText(out.text, {
-              prepared: preparedPaste,
-              before: checkMissed
-                ? () => {
-                    keySeqAtPaste = userKeySeq
-                    return Promise.resolve(currentFocus)
-                  }
-                : undefined,
-              landed: checkMissed ? (was) => checkPaste(was, out.text, keySeqAtPaste) : undefined,
-              onSettled: (landed) => {
-                if (seq !== recordingSeq) return
-                if (landed === false && getPasteMissedAlert()) pasteMissedAlert(out.text)
-                else void trackPaste(out.text)
-              }
-            })
-            setView({ kind: 'done', source: 'phone-audio' })
-          }
-
-          if (keepHistory()) {
-            try {
-              getDb().saveHistory({
-                ...baseRow(job, null),
-                status: 'ok',
-                rawText: rec.raw,
-                refinedText: out.text,
-                asrEngine: rec.engine,
-                model: out.model,
-                transcribeMs: Math.round(transcribeMs),
-                refineMs: Math.round(refineMs),
-                error: null,
-                selectedText: null,
-                askResult: null
-              })
-              notifyHub('history')
-            } catch (e) {
-              console.warn('phone history write failed', e)
-            }
-          }
-
-          return {
-            type: 'audio.result',
-            sessionId: sid,
-            purpose: 'dictate',
-            status,
-            text: out.text,
-            refined: wasRefined,
-            refineFallback,
-            reason: guard.allowed ? null : (guard.reason ?? 'not_editable'),
-            timings: { firstCaptionMs, stopToFinalMs }
-          }
-        } catch (err) {
-          setView({ kind: 'error' })
-          const { title, description } = alertFor(err)
-          showAlert({ id: 'dictation-error', title, description, autoHideMs: 5000 })
-          return {
-            type: 'audio.result',
-            sessionId: sid,
-            status: 'error',
-            reason: err instanceof Error ? err.message : String(err)
-          }
-        } finally {
-          busy = false
-          activeInputSource = 'local'
-          remoteFsm.onCompleted()
-        }
+        return finishPhoneDictationAudio(finished, capturedFocus, firstCaptionMs, 'dictate', true)
       },
       onAudioCancel: (_sid, purpose, reason) => {
         if (purpose === 'system_mic') {
