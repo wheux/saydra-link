@@ -1,0 +1,55 @@
+name: SaydraLink
+options:
+  bundleIdPrefix: com.saydralink
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+  generateEmptyDirectories: true
+
+packages:
+  SaydraLinkCore:
+    path: Packages/SaydraLinkCore
+
+targets:
+  SaydraLink:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: SaydraLinkApp/Sources
+      - path: SaydraLinkApp/Resources/Assets.xcassets
+    info:
+      path: SaydraLinkApp/Resources/Info.plist
+    settings:
+      base:
+        PRODUCT_NAME: SaydraLink
+        PRODUCT_BUNDLE_IDENTIFIER: com.saydralink.ipad
+        MARKETING_VERSION: "0.7.0"
+        CURRENT_PROJECT_VERSION: "10"
+        TARGETED_DEVICE_FAMILY: "2"
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: SaydraLinkApp/Resources/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        ENABLE_BITCODE: NO
+    dependencies:
+      - package: SaydraLinkCore
+        product: SaydraLinkCore
+
+  SaydraLinkTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: SaydraLinkApp/Tests
+    dependencies:
+      - target: SaydraLink
+      - package: SaydraLinkCore
+        product: SaydraLinkCore
+    settings:
+      base:
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/SaydraLink.app/$(BUNDLE_EXECUTABLE_PATH_FOLDER_PATH)/SaydraLink"
+        BUNDLE_LOADER: "$(TEST_HOST)"
