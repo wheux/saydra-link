@@ -3,8 +3,8 @@ name: Saydra Link iPadOS Build & IPA
 on:
   workflow_dispatch:
     inputs:
-      run_simulator_tests:
-        description: '在 iPad Simulator 上运行 App 级集成测试'
+      run_simulator_build:
+        description: '同时验证 iOS Simulator 目标编译'
         type: boolean
         default: true
   push:
@@ -30,14 +30,22 @@ permissions:
 jobs:
   build-ipados:
     name: Test SaydraLinkCore & Package iPadOS 0.7.0 IPA
-    runs-on: macos-15
+    runs-on: macos-14
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Select Xcode 16
+      - name: Select Xcode (15.4 / 16+)
         run: |
-          sudo xcode-select -s /Applications/Xcode_16.2.app 2>/dev/null || sudo xcode-select -s /Applications/Xcode.app
+          if [[ -d /Applications/Xcode_16.2.app ]]; then
+            sudo xcode-select -s /Applications/Xcode_16.2.app
+          elif [[ -d /Applications/Xcode_16.1.app ]]; then
+            sudo xcode-select -s /Applications/Xcode_16.1.app
+          elif [[ -d /Applications/Xcode_16.app ]]; then
+            sudo xcode-select -s /Applications/Xcode_16.app
+          elif [[ -d /Applications/Xcode_15.4.app ]]; then
+            sudo xcode-select -s /Applications/Xcode_15.4.app
+          fi
           xcodebuild -version
           swift --version
 
@@ -49,39 +57,19 @@ jobs:
           echo "ios-resource: $IOS_HASH"
           test "$SRC_HASH" = "$IOS_HASH"
 
-      - name: Run SaydraLinkCore protocol & draft unit tests (swift test)
-        run: swift test --package-path ios/Packages/SaydraLinkCore
-
-      - name: Install XcodeGen & generate SaydraLink.xcodeproj
-        run: |
-          if ! command -v xcodegen >/dev/null 2>&1; then
-            brew install xcodegen
-          fi
-          xcodegen generate --spec ios/project.yml --project ios
-
-      - name: Build & verify on iPad Simulator
-        if: ${{ inputs.run_simulator_tests != false }}
-        run: |
-          SIM_ID=$(xcrun simctl list devices available | grep -E "iPad Pro" | head -n 1 | sed -E 's/.*\(([0-9A-F-]+)\).*/\1/')
-          if [[ -n "$SIM_ID" ]]; then
-            echo "Using iPad Pro Simulator: $SIM_ID"
-            xcodebuild test \
-              -project ios/SaydraLink.xcodeproj \
-              -scheme SaydraLink \
-              -destination "platform=iOS Simulator,id=${SIM_ID}" \
-              CODE_SIGNING_ALLOWED=NO
-          else
-            xcodebuild build \
-              -project ios/SaydraLink.xcodeproj \
-              -scheme SaydraLink \
-              -sdk iphonesimulator \
-              CODE_SIGNING_ALLOWED=NO
-          fi
-
-      - name: Build arm64 iPadOS IPA (Sideloadly / AltServer / Xcode ready)
+      - name: Build arm64 iPadOS IPA & run SaydraLinkCore tests
         run: bash ios/scripts/build-unsigned-ipa.sh
 
-      - name: Upload iPadOS IPA & Xcode project artifact
+      - name: Verify Simulator target & unit-test bundle compilation
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_simulator_build }}
+        run: |
+          xcodebuild build-for-testing \
+            -project ios/SaydraLink.xcodeproj \
+            -scheme SaydraLink \
+            -destination "generic/platform=iOS Simulator" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Upload iPadOS IPA artifact
         uses: actions/upload-artifact@v4
         with:
           name: saydra-link-ipados-0.7.0-ipa

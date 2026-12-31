@@ -85,13 +85,15 @@ public final class PinnedTLSSessionDelegate: NSObject, URLSessionDelegate, URLSe
               space.host == expectedHost,
               space.port == expectedPort,
               let serverTrust = space.serverTrust,
-              let certChain = SecTrustCopyCertificateChain(serverTrust) as? [SecCertificate],
-              let leafCert = certChain.first else {
+              let certChain = SecTrustCopyCertificateChain(serverTrust),
+              CFArrayGetCount(certChain) > 0,
+              let firstCertPtr = CFArrayGetValueAtIndex(certChain, 0) else {
             markPinningFailure()
             completionHandler(.cancelAuthenticationChallenge, nil)
             return
         }
 
+        let leafCert = Unmanaged<SecCertificate>.fromOpaque(firstCertPtr).takeUnretainedValue()
         let derData = SecCertificateCopyData(leafCert) as Data
         let actualFingerprint = PairingValidator.sha256Hex(ofDER: derData)
 

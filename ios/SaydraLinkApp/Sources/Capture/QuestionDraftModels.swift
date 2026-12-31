@@ -4,6 +4,7 @@ import Foundation
 import ImageIO
 import PencilKit
 import SaydraLinkCore
+import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 import Vision

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Saydra Link iPadOS 0.7.0 可复现构建、协议单测与 IPA 打包脚本（适用于 macOS 14/15 + Xcode 15/16）
+# Saydra Link iPadOS 0.7.0 可复现构建、协议单测与 IPA 打包脚本（适用于 macOS 14/15 + Xcode 15.4/16）
 # 用法：
 #   bash ios/scripts/build-unsigned-ipa.sh
 # 输出：
@@ -29,7 +29,7 @@ xcodebuild build \
   -project "${IOS_DIR}/SaydraLink.xcodeproj" \
   -scheme SaydraLink \
   -configuration Release \
-  -sdk iphoneos \
+  -destination "generic/platform=iOS" \
   -derivedDataPath "${BUILD_DIR}/DerivedData" \
   ARCHS=arm64 \
   ONLY_ACTIVE_ARCH=NO \

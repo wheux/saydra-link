@@ -3,7 +3,7 @@ options:
   bundleIdPrefix: com.saydralink
   deploymentTarget:
     iOS: "17.0"
-  xcodeVersion: "16.0"
+  xcodeVersion: "15.4"
   generateEmptyDirectories: true
 
 packages:
@@ -26,7 +26,11 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.saydralink.ipad
         MARKETING_VERSION: "0.7.0"
         CURRENT_PROJECT_VERSION: "10"
-        TARGETED_DEVICE_FAMILY: "2"
+        SDKROOT: iphoneos
+        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+        SUPPORTS_MACCATALYST: NO
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: SaydraLinkApp/Resources/Info.plist
@@ -49,7 +53,19 @@ targets:
         product: SaydraLinkCore
     settings:
       base:
+        SDKROOT: iphoneos
+        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+        TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
         GENERATE_INFOPLIST_FILE: YES
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/SaydraLink.app/$(BUNDLE_EXECUTABLE_PATH_FOLDER_PATH)/SaydraLink"
         BUNDLE_LOADER: "$(TEST_HOST)"
+
+schemes:
+  SaydraLink:
+    build:
+      targets:
+        SaydraLink: all
+    test:
+      targets:
+        - SaydraLinkTests
