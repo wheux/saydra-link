@@ -41,6 +41,7 @@ export interface TransferItem {
 export interface TransferState {
   clipboardSyncEnabled: boolean
   receiveDir: string
+  defaultReceiveDir?: string
   activeCount: number
   items: TransferItem[]
 }
@@ -163,5 +164,7 @@ export const TRANSFER_IPC = {
   openFile: 'transfer:open-file',
   revealFile: 'transfer:reveal-file',
   openReceiveDir: 'transfer:open-receive-dir',
+  chooseReceiveDir: 'transfer:choose-receive-dir',
+  resetReceiveDir: 'transfer:reset-receive-dir',
   readImagePreview: 'transfer:read-image-preview'
 } as const

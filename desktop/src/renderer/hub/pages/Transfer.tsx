@@ -136,6 +136,32 @@ export function Transfer({
     if (!res.ok && res.message) toast(res.message)
   }
 
+  const chooseReceiveDir = async () => {
+    const res = await window.rea.transferChooseReceiveDir()
+    if (!res.ok) {
+      toast(res.message || '更改保存位置失败')
+      return
+    }
+    if (!res.canceled && res.state) {
+      setState(res.state)
+      toast(`新收到的文件将保存到：${res.state.receiveDir}`)
+    }
+  }
+
+  const resetReceiveDir = async () => {
+    const updated = await window.rea.transferResetReceiveDir()
+    if (updated) {
+      setState(updated)
+      toast(`已恢复默认保存目录：${updated.receiveDir}`)
+    }
+  }
+
+  const isCustomReceiveDir = Boolean(
+    state?.receiveDir &&
+      state?.defaultReceiveDir &&
+      state.receiveDir.toLowerCase() !== state.defaultReceiveDir.toLowerCase()
+  )
+
   const items = (state?.items ?? []).filter((it) => filter === 'all' || it.direction === filter)
 
   return (
@@ -156,6 +182,10 @@ export function Transfer({
           </p>
         </div>
         <div class="transfer-head-actions">
+          <Button variant="outline" size="sm" onClick={() => void chooseReceiveDir()}>
+            <Icon name="edit" size={14} />
+            <span>更改保存位置</span>
+          </Button>
           <Button variant="outline" size="sm" onClick={() => void window.rea.transferOpenReceiveDir()}>
             <Icon name="folder" size={14} />
             <span>打开接收目录</span>
@@ -181,10 +211,18 @@ export function Transfer({
             </b>
             <small>
               {!running
-                ? '请先在「设置 → 音频」开启局域网接收器并连接手机。'
+                ? `保存位置：${state?.receiveDir || '下载/SaydraLink'} · 请先在「设置 → 音频」开启局域网接收器`
                 : connected
-                  ? `接收目录：${state?.receiveDir || '下载/SaydraLink'} · 支持拖拽图片 / PDF / ZIP 到此页发送`
-                  : '手机打开 Saydra Link 后会自动重连，无需重新扫码。'}
+                  ? `保存位置：${state?.receiveDir || '下载/SaydraLink'} · 支持拖拽图片 / PDF / ZIP 到此页发送`
+                  : `保存位置：${state?.receiveDir || '下载/SaydraLink'} · 手机打开 Saydra Link 后会自动重连`}
+              {isCustomReceiveDir && (
+                <>
+                  {' '}
+                  <button type="button" class="link-btn" onClick={() => void resetReceiveDir()}>
+                    恢复默认
+                  </button>
+                </>
+              )}
             </small>
           </div>
         </div>

@@ -121,6 +121,7 @@ export function allocateUniqueFilePath(
 export interface TransferStoreOptions {
   dataDir: string
   receiveDir: string
+  defaultReceiveDir?: string
   clipboardSyncEnabled?: boolean
   onStateChanged?: (state: TransferState) => void
 }
@@ -128,7 +129,8 @@ export interface TransferStoreOptions {
 export class TransferStore {
   private readonly metaFile: string
   private readonly outgoingDir: string
-  private readonly receiveDir: string
+  private readonly defaultReceiveDir: string
+  private receiveDir: string
   private readonly reservedPaths = new Set<string>()
   private readonly activeIds = new Set<string>()
   private clipboardSyncEnabled: boolean
@@ -137,10 +139,17 @@ export class TransferStore {
   constructor(private readonly opts: TransferStoreOptions) {
     this.metaFile = join(opts.dataDir, 'lan-transfers.json')
     this.outgoingDir = join(opts.dataDir, 'transfers', 'outgoing')
-    this.receiveDir = opts.receiveDir
+    this.defaultReceiveDir = resolve(opts.defaultReceiveDir ?? opts.receiveDir)
+    this.receiveDir = resolve(opts.receiveDir)
     this.clipboardSyncEnabled = Boolean(opts.clipboardSyncEnabled)
     mkdirSync(this.outgoingDir, { recursive: true })
-    mkdirSync(this.receiveDir, { recursive: true })
+    try {
+      mkdirSync(this.receiveDir, { recursive: true })
+    } catch {
+      // 若自定义目录所在盘符暂不可用，自动回退默认接收目录避免服务无法启动
+      this.receiveDir = this.defaultReceiveDir
+      mkdirSync(this.receiveDir, { recursive: true })
+    }
     this.load()
   }
 
@@ -155,6 +164,25 @@ export class TransferStore {
   getReceiveDir(): string {
     mkdirSync(this.receiveDir, { recursive: true })
     return this.receiveDir
+  }
+
+  /**
+   * 实时切换手机传文件保存目录（先验证目录可创建且具备写入权限；已有历史记录保留各自原路径）。
+   */
+  setReceiveDir(nextDir: string): TransferState {
+    const clean = nextDir.trim()
+    const target = clean ? resolve(clean) : this.defaultReceiveDir
+    mkdirSync(target, { recursive: true })
+    const probe = join(target, `.saydra-link-write-probe-${Date.now()}.tmp`)
+    try {
+      writeFileSync(probe, 'ok', 'utf8')
+      unlinkSync(probe)
+    } catch (err) {
+      throw new Error(`所选目录不可写，请更换其他文件夹：${err instanceof Error ? err.message : String(err)}`)
+    }
+    this.receiveDir = target
+    this.emit()
+    return this.getState()
   }
 
   getOutgoingDir(): string {
@@ -172,6 +200,7 @@ export class TransferStore {
     return {
       clipboardSyncEnabled: this.clipboardSyncEnabled,
       receiveDir: this.receiveDir,
+      defaultReceiveDir: this.defaultReceiveDir,
       activeCount: this.activeIds.size,
       items: this.items.map((x) => ({ ...x }))
     }

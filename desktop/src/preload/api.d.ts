@@ -140,6 +140,8 @@ declare global {
       transferOpenFile(id: string): Promise<Result>
       transferRevealFile(id: string): Promise<Result>
       transferOpenReceiveDir(): Promise<void>
+      transferChooseReceiveDir(): Promise<{ ok: boolean; canceled?: boolean; message?: string; state?: TransferState }>
+      transferResetReceiveDir(): Promise<TransferState | null>
       transferReadImagePreview(id: string): Promise<string | null>
     }
   }

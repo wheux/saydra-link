@@ -81,6 +81,7 @@ export interface LanServerCallbacks {
 export interface LanServerOptions {
   dataDir: string
   transferReceiveDir?: string
+  defaultTransferReceiveDir?: string
   clipboardSyncEnabled?: boolean
   preferredPort?: number
   discoveryPort?: number // 局域网 UDP 同身份发现端口（默认 48766，传 0 可禁用或使用随机端口）
@@ -235,6 +236,7 @@ export class LanBridgeServer {
     this.transfers = new TransferStore({
       dataDir: opts.dataDir,
       receiveDir: opts.transferReceiveDir ?? join(opts.dataDir, 'transfers', 'received'),
+      defaultReceiveDir: opts.defaultTransferReceiveDir ?? join(opts.dataDir, 'transfers', 'received'),
       clipboardSyncEnabled: Boolean(opts.clipboardSyncEnabled),
       onStateChanged: (st) => this.opts.callbacks.onTransferStateChanged?.(st)
     })
@@ -306,6 +308,10 @@ export class LanBridgeServer {
 
   getTransferReceiveDir(): string {
     return this.transfers.getReceiveDir()
+  }
+
+  setTransferReceiveDir(dir: string): TransferState {
+    return this.transfers.setReceiveDir(dir)
   }
 
   getTransferItem(id: string): TransferItem | null {
