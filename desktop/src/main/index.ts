@@ -213,7 +213,7 @@ import {
 import { isMac, platform } from './platform'
 import { grantMacPermission, macPermissions } from './platform/mac'
 import { probeRunLoop } from './platform/mac-keyboard'
-import { focusInfo, isMuted, setMuted, startHelper, type FocusInfo } from './platform/helper'
+import { call as helperCall, focusInfo, isMuted, setMuted, startHelper, type FocusInfo } from './platform/helper'
 
 // 独立版本数据目录隔离：绝不读取或覆盖用户原有的 Saydra 0.2.20 (%APPDATA%\Saydra 或 REATypeless)。
 // 若在打包目录同级放置 portable.flag，则进入 D 盘绿色便携模式，数据统一存放在程序同级 data 目录。
@@ -652,6 +652,10 @@ function stopSystemMicOutput(): void {
     cancelParallelSystemMicDictation('通用麦已停止，并行听写已中止')
   }
   const wasStreaming = virtualMicState.streaming || activeSystemMicSessionId !== null
+  if(studyMic) {
+    studyMic=null
+    if(studyWindow && !studyWindow.isDestroyed())studyWindow.webContents.send('study:action','disconnect')
+  }
   activeSystemMicSessionId = null
   virtualMicState = {
     ...virtualMicState,
@@ -3358,6 +3362,7 @@ function refreshTray(): void {
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: '英语精听', click: openStudy },
+      { label: '允许每日英语前台遥控', visible: process.platform==='win32', type:'checkbox', checked:dailyAllowed, click:item=>{dailyAllowed=item.checked} },
       { label: '打开 Saydra Link 主页', click: () => openHub('home') },
       { label: '拍题 / 截图识公式', click: () => openHub('ocr') },
       { label: '万能剪贴板', click: () => openHub('clipboard') },
@@ -3375,19 +3380,38 @@ function refreshTray(): void {
 }
 
 
+let dailyAllowed=false
+let dailyPending=false
+async function dailyCommand(action:string):Promise<string>{
+  if(!dailyAllowed || process.platform!=='win32')return '请在电脑托盘允许每日英语遥控'
+  if(dailyPending)return '正在处理上一条指令'
+  dailyPending=true
+  try {
+    const result=await helperCall('daily',{action},1500)
+    return result?.accepted?'':'请切到每日英语听力主窗口并松开修饰键'
+  } finally { dailyPending=false }
+}
 let studyWindow: BrowserWindow | null = null
+let studyMic: string | null = null
+ipcMain.handle('study:tap',(event, enabled: boolean)=>{
+  if (!studyWindow || studyWindow.isDestroyed() || event.sender!==studyWindow.webContents) return false
+  studyMic = enabled===true && virtualMicState.streaming ? activeSystemMicSessionId : null
+  return !!studyMic
+})
 function openStudy(): void {
   if (studyWindow && !studyWindow.isDestroyed()) { studyWindow.show(); studyWindow.focus(); return }
-  const win = new BrowserWindow({width:900,height:670,minWidth:550,minHeight:510,
+  const win = new BrowserWindow({width:940,height:780,minWidth:550,minHeight:510,
     webPreferences:{preload:join(import.meta.dirname,'../preload/study.cjs'),sandbox:true,nodeIntegration:false,contextIsolation:true,backgroundThrottling:false}})
   studyWindow = win
-  win.on('closed',()=>{ if (studyWindow === win) studyWindow = null })
+  win.on('closed',()=>{ if (studyWindow === win) { studyMic=null; studyWindow = null } })
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}))
   win.webContents.on('will-navigate',e=>e.preventDefault())
   if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL) void win.loadURL(process.env.ELECTRON_RENDERER_URL+'/study.html')
   else void win.loadFile(join(import.meta.dirname,'../renderer/study.html'))
 }
-function controlStudy(action:string): string {
+function controlStudy(action:string): string | Promise<string> {
+  if(action.startsWith('daily.')) return dailyCommand(action.slice(6))
+  if(action==='echo' && !activeSystemMicSessionId) return '请先开启 iPad 通用麦'
   const win = studyWindow
   if (!win || win.isDestroyed() || win.webContents.isLoading()) return '先在电脑托盘打开英语精听并选择材料'
   win.webContents.send('study:action',action)
@@ -3710,6 +3734,9 @@ function startLanBridge(): void {
           if (sessionId !== activeSystemMicSessionId) return
           // 1. 通用麦原始宽频音频（16kHz / 24kHz / 48kHz）持续无损直通给虚拟播放端（如 CABLE Input），永不中断
           bar?.webContents.send(LAN_IPC.vmicPcm, samples)
+          if(studyMic===sessionId && studyWindow && !studyWindow.isDestroyed()){
+            studyWindow.webContents.send('study:pcm',samples,sampleRate)
+          }
           // 2. 仅当用户主动按下听写快捷键挂载了 parallelTap 时，才抗混叠下采样至 16kHz 并行拷贝给听写识别引擎
           if (parallelTap) {
             const pcm16k = sampleRate === 16_000 ? new Float32Array(samples) : resampleFloat32To16k(samples, sampleRate)

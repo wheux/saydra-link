@@ -10,7 +10,7 @@ $ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = New-Object System.Text.UTF8Encoding $false
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
 
-Add-Type -ReferencedAssemblies UIAutomationClient, UIAutomationTypes, WindowsBase -TypeDefinition @'
+Add-Type -ReferencedAssemblies UIAutomationClient, UIAutomationTypes, WindowsBase, System -TypeDefinition @'
 using System;
 using System.Collections;
 using System.Runtime.InteropServices;
@@ -18,6 +18,43 @@ using System.Windows.Automation;
 using System.Windows.Automation.Text;
 
 public static class ReaHelper {
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+    public static bool Daily(string action) {
+        byte vk;
+        switch (action) {
+            case "play": vk=80; break;
+            case "previous": case "back": vk=37; break;
+            case "next": case "forward": vk=39; break;
+            case "slower": vk=189; break;
+            case "faster": vk=187; break;
+            case "reveal": vk=79; break;
+            default: return false;
+        }
+        IntPtr hwnd=GetForegroundWindow();
+        uint pid;
+        if (hwnd==IntPtr.Zero || GetWindowThreadProcessId(hwnd,out pid)==0) return false;
+        using(var process=System.Diagnostics.Process.GetProcessById((int)pid)) {
+            if (!String.Equals(process.ProcessName,"ting_en",StringComparison.OrdinalIgnoreCase) || process.MainWindowHandle!=hwnd) return false;
+        }
+        foreach(int mod in new int[]{16,17,18,91,92}) if(GetAsyncKeyState(mod)<0) return false;
+        bool shift=action=="back" || action=="forward";
+        if(GetForegroundWindow()!=hwnd) return false;
+        keybd_event(17,0,0,UIntPtr.Zero);
+        if(shift) keybd_event(16,0,0,UIntPtr.Zero);
+        try {
+            if(GetForegroundWindow()!=hwnd) return false;
+            uint ext=(vk==37||vk==39)?1u:0u;
+            keybd_event(vk,0,ext,UIntPtr.Zero);
+            keybd_event(vk,0,ext|2u,UIntPtr.Zero);
+        } finally {
+            if(shift) keybd_event(16,0,2,UIntPtr.Zero);
+            keybd_event(17,0,2,UIntPtr.Zero);
+        }
+        return true;
+    }
     const int MaxDoc = 20000;
     static AutomationElement watched;
 
@@ -161,6 +198,7 @@ while ($true) {
         $id = $req.id
         $before = if ($req.before) { [int]$req.before } else { 0 }
         switch ($req.cmd) {
+            'daily' { $out = @{ accepted = [ReaHelper]::Daily([string]$req.action) } }
             'focus' { $out = [ReaHelper]::Focus($before, $false) }
             'watch' { $out = [ReaHelper]::Focus($before, $true) }
             'watched' { $out = [ReaHelper]::Watched() }

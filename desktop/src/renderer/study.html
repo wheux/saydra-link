@@ -3,13 +3,13 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; media-src blob:; style-src 'self' 'unsafe-inline'; script-src 'self'">
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f4f6f3;color:#172e2b;font:15px system-ui,"Microsoft YaHei",sans-serif}
-main{max-width:900px;padding:30px 5%;margin:auto}header,nav,footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+main{max-width:900px;padding:12px 4%;margin:auto}header,nav,footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 h1{font-size:23px;margin-right:auto}button{border:1px solid #cbd9d4;background:white;color:#204541;border-radius:11px;font:inherit;padding:11px 18px;cursor:pointer}
 button:hover{background:#e4eee8}button:focus-visible{outline:3px solid #de9854}
 #study-play{background:#15564b;color:white;min-width:130px}small{color:#53746d;letter-spacing:1px}
-section{background:white;border:1px solid #dae3dc;border-radius:20px;padding:26px;margin:20px 0}
-article{min-height:170px;display:grid;place-items:center;font-size:24px;line-height:1.6;white-space:pre-line;text-align:center}
-progress{width:100%;accent-color:#13735e;height:7px}nav{justify-content:center}footer{margin-top:22px}#rate{min-width:54px;text-align:center}
+section{background:white;border:1px solid #dae3dc;border-radius:20px;padding:18px;margin:12px 0}
+article{min-height:78px;display:grid;place-items:center;font-size:24px;line-height:1.6;white-space:pre-line;text-align:center}
+progress{width:100%;accent-color:#13735e;height:7px}nav{justify-content:center}footer{margin-top:14px}button:disabled{opacity:.45;cursor:default}#notice{font-size:14px;min-height:22px}#echo{border-color:#278579}#done:enabled{background:#a93422;color:white}#rate{min-width:54px;text-align:center}
 #study-reveal{margin-left:auto}p{color:#586e69;overflow-wrap:anywhere}
 </style></head><body><main>
 <header><h1>英语精听</h1><button id="load">选择音频与字幕</button><input id="files" hidden type="file" multiple accept="audio/*,.srt,.lrc"></header>
@@ -18,4 +18,9 @@ progress{width:100%;accent-color:#13735e;height:7px}nav{justify-content:center}f
 <article id="caption">请选择学习材料</article><progress id="progress" max="1" value="0"></progress>
 <footer><button id="study-slower">−</button><span id="rate">1.0×</span><button id="study-faster">＋</button><button id="study-reveal">显示原文</button></footer></section>
 <nav><button id="study-previous">上一句</button><button id="study-play">播放</button><button id="study-repeat">重听本句</button><button id="study-next">下一句</button></nav>
-<p id="notice" role="status"></p><audio id="track"></audio></main><script type="module" src="./study.ts"></script></body></html>
+<footer><button title="需先在 iPad 开启通用麦。听完原音会自动开始录音。" id="echo">听后跟读</button><button id="done" disabled>结束录音</button>
+<button id="mine">我的录音</button><button id="compare">连续对比</button><button id="export">导出给 Gemini</button></footer>
+<canvas id="waves" width="1000" height="80" style="width:100%;height:54px"></canvas>
+<nav><button id="star">收藏</button><select id="reason" aria-label="错因" style="font:inherit;padding:10px;border-radius:10px"><option>未分类</option><option>连读</option><option>弱读</option><option>生词</option><option>熟词生音</option><option>语速</option><option>发音</option></select>
+<button id="review">复习</button><button id="clear">清除本课记录</button></nav>
+<p id="notice" role="status"></p><audio id="track"></audio><audio id="take"></audio></main><script type="module" src="./study.ts"></script></body></html>

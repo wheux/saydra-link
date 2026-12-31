@@ -73,7 +73,7 @@ export interface LanServerCallbacks {
     ocrReady?: boolean
   }
   getVirtualMicState?: () => VirtualMicState
-  onVoiceControl?: (action: string, session: string, token: string) => string
+  onVoiceControl?: (action: string, session: string, token: string) => string | Promise<string>
   onAudioStart: (
     session: AudioStartMsg,
     purpose: AudioPurpose,
@@ -1453,12 +1453,13 @@ export class LanBridgeServer {
         this.voiceRequests.set(ws, seen)
         let error = seen.get(msg.id)
         if (error === undefined) {
-          const study = ['play','previous','next','repeat','slower','faster','reveal'].includes(msg.action)
+          const study = ['play','previous','next','repeat','slower','faster','reveal','back','forward','star','review','echo','done','mine','compare','daily.play','daily.previous','daily.next','daily.back','daily.forward','daily.slower','daily.faster','daily.reveal'].includes(msg.action)
           const allowed = study ? this.primaryDeviceId === device.id :
             ['begin','finish','cancel'].includes(msg.action) && this.audioSessions.currentPurpose === 'system_mic' &&
             this.audioSessions.currentDeviceId === device.id && this.audioSessions.currentSessionId === msg.session &&
             typeof msg.token === 'string' && /^[a-f0-9-]{36}$/i.test(msg.token)
-          error = allowed ? (this.opts.callbacks.onVoiceControl?.(msg.action,msg.session,msg.token) ?? '请升级电脑端') : '请检查电脑主设备和当前供音会话'
+          seen.set(msg.id, '指令处理中，请勿重复发送')
+          error = allowed ? (await this.opts.callbacks.onVoiceControl?.(msg.action,msg.session,msg.token) ?? '请升级电脑端') : '请检查电脑主设备和当前供音会话'
           if (seen.size >= 128) seen.delete(seen.keys().next().value!)
           seen.set(msg.id,error)
         }
