@@ -8,6 +8,11 @@ import com.saydralink.app.audio.MicStreamRecorder
 import com.saydralink.app.data.AppMode
 import com.saydralink.app.data.AppUpdateState
 import com.saydralink.app.data.AudioSessionResult
+import com.saydralink.app.data.ClipboardCacheStats
+import com.saydralink.app.data.ClipboardCategory
+import com.saydralink.app.data.ClipboardDbHelper
+import com.saydralink.app.data.ClipboardEntry
+import com.saydralink.app.data.ClipboardPrivacy
 import com.saydralink.app.data.ConnectionState
 import com.saydralink.app.data.DiagLogStore
 import com.saydralink.app.data.DraftStore
@@ -27,8 +32,16 @@ import com.saydralink.app.network.LanSessionClient
 import com.saydralink.app.network.NetworkMonitor
 import com.saydralink.app.network.PairClient
 import com.saydralink.app.network.TransferHttpClient
+import com.saydralink.app.service.ClipboardQuickNotification
+import com.saydralink.app.service.FloatingClipboardOverlay
 import com.saydralink.app.service.SystemMicForegroundService
+import com.saydralink.app.speech.FormulaOutputFormat
+import com.saydralink.app.speech.SubjectDictRule
+import com.saydralink.app.speech.SubjectMode
+import com.saydralink.app.speech.SubjectSpeechEngine
 import com.saydralink.app.speech.SystemSpeechInput
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -91,6 +104,28 @@ data class AppUiState(
     val transfers: List<TransferRecord> = emptyList(),
     val activeTransferCount: Int = 0,
     val transferBanner: String? = null,
+    // v0.5.0 万能剪贴板（基于本地 SQLite + 独立图片缓存）
+    val clipboardEntries: List<ClipboardEntry> = emptyList(),
+    val clipboardCategory: ClipboardCategory = ClipboardCategory.ALL,
+    val clipboardSearch: String = "",
+    val clipboardStats: ClipboardCacheStats = ClipboardCacheStats(0, 0, 0, 0L),
+    val clipboardPausedUntil: Long = 0L, // 0 未暂停，-1 永久暂停，>0 暂停至该时间戳
+    val clipboardSensitiveFilter: Boolean = true,
+    val clipboardSyncPcToPhone: Boolean = true,
+    val clipboardSyncPhoneToPc: Boolean = true,
+    val clipboardMaxItems: Int = 500,
+    val clipboardRetentionDays: Int = 30,
+    val clipboardNotifEnabled: Boolean = false,
+    val clipboardOverlayEnabled: Boolean = false,
+    val clipboardBanner: String? = null,
+    val latestPcClipText: String? = null,
+    // v0.5.0 学科语音输入模式
+    val subjectMode: SubjectMode = SubjectMode.AUTO,
+    val formulaFormat: FormulaOutputFormat = FormulaOutputFormat.UNICODE,
+    val subjectDictRules: List<SubjectDictRule> = emptyList(),
+    val lastDraftRaw: String = "",
+    val lastDraftConverted: String = "",
+    val lastDetectedSubject: SubjectMode = SubjectMode.DAILY,
     // 应用内更新与数据迁移
     val updateState: AppUpdateState = AppUpdateState.Idle,
     val showUpdateDialog: Boolean = false,
@@ -120,6 +155,8 @@ class AppController(context: Context) {
     private val draftStore = DraftStore(appContext)
     private val diagStore = DiagLogStore(appContext)
     val transferStore = TransferStore(appContext)
+    val clipboardDb = ClipboardDbHelper(appContext)
+    private val prefs = appContext.getSharedPreferences("saydra_v050_prefs", Context.MODE_PRIVATE)
     private val recorder = MicStreamRecorder()
     private val speech = SystemSpeechInput(appContext)
 
@@ -163,17 +200,31 @@ class AppController(context: Context) {
     var onRequestInstallApk: ((File) -> Unit)? = null
 
     init {
+        SubjectSpeechEngine.ensureLoaded(appContext)
         val loaded = pairingStore.loadDetailed()
         val savedHost = loaded.host
         val savedDraft = draftStore.load()
         val savedTransfers = transferStore.loadAll()
         val speechAvail = speech.checkAvailability()
+        val savedSubject = SubjectMode.fromWire(prefs.getString("subject_mode", "auto"))
+        val savedFormat = FormulaOutputFormat.fromWire(prefs.getString("formula_format", "unicode"))
+        val savedDictRules = loadDictRulesFromPrefs()
+        val clipMax = prefs.getInt("clip_max_items", 500)
+        val clipDays = prefs.getInt("clip_retention_days", 30)
+        val clipSens = prefs.getBoolean("clip_sensitive_filter", true)
+        val clipPcToPhone = prefs.getBoolean("clip_sync_pc_to_phone", true)
+        val clipPhoneToPc = prefs.getBoolean("clip_sync_phone_to_pc", true)
+        val clipPaused = prefs.getLong("clip_paused_until", 0L)
+        val clipNotif = prefs.getBoolean("clip_notif_enabled", false)
         val initialLogs = diagStore.append(
             "app_start",
             if (savedHost != null) "paired=${savedHost.pcName}(${savedHost.activeIp}:${savedHost.port})" else "unpaired"
         )
 
         val initialAuth = if (savedHost != null) PairedAuthState.Authorized(savedHost) else PairedAuthState.Unpaired
+        val initialClips = clipboardDb.query(ClipboardCategory.ALL, "", 200)
+        val initialStats = clipboardDb.getStats()
+        val latestPc = clipboardDb.latestFromPc()?.text
         _state.update {
             it.copy(
                 authState = initialAuth,
@@ -182,12 +233,26 @@ class AppController(context: Context) {
                 draftText = savedDraft.text,
                 draftMsgId = savedDraft.msgId,
                 transfers = savedTransfers,
+                clipboardEntries = initialClips,
+                clipboardStats = initialStats,
+                clipboardPausedUntil = clipPaused,
+                clipboardSensitiveFilter = clipSens,
+                clipboardSyncPcToPhone = clipPcToPhone,
+                clipboardSyncPhoneToPc = clipPhoneToPc,
+                clipboardMaxItems = clipMax,
+                clipboardRetentionDays = clipDays,
+                clipboardNotifEnabled = clipNotif,
+                latestPcClipText = latestPc,
+                subjectMode = savedSubject,
+                formulaFormat = savedFormat,
+                subjectDictRules = savedDictRules,
                 speechAvailable = speechAvail.available,
                 speechAvailabilityHint = if (speechAvail.available) "" else speechAvail.detail,
                 // 仅当真正未配对且无存储读取异常时才默认打开配对弹窗
                 showPairingDialog = savedHost == null && loaded.storageError == null
             )
         }
+        if (clipNotif) ClipboardQuickNotification.show(appContext, latestPc)
 
         SystemMicForegroundService.onStopFromNotification = {
             scope.launch { stopSystemMic("notification_stop") }
@@ -425,7 +490,7 @@ class AppController(context: Context) {
         }
         scope.launch {
             lan.transferAcks.collect { (id, status, err) ->
-                updateTransferRecord(id) { cur ->
+                updateTransferRecord(id, persist = true) { cur ->
                     cur.copy(
                         status = if (status == "done") TransferStatus.DONE else TransferStatus.ERROR,
                         transferredBytes = if (status == "done") cur.size else cur.transferredBytes,
@@ -437,6 +502,11 @@ class AppController(context: Context) {
                 } else {
                     _state.update { it.copy(transferBanner = "文字发送失败：${err ?: "未知错误"}，可点击重试") }
                 }
+            }
+        }
+        scope.launch {
+            lan.dictSyncIncoming.collect { rulesJson ->
+                mergeIncomingDictRules(rulesJson)
             }
         }
     }
@@ -641,8 +711,8 @@ class AppController(context: Context) {
         if (_state.value.micRecording || _state.value.micStarting) {
             cancelMicRecording("mode_switch")
         }
-        // 切到「互传」页面时允许电脑通用麦克风继续后台供音；切往其他语音/文字模式时才停通用麦
-        if (_state.value.sysMicStreaming && target != AppMode.TRANSFER) {
+        // 切到「互传」或「剪贴板」页面时允许电脑通用麦克风继续后台供音；切往其他语音/文字模式时才停通用麦
+        if (_state.value.sysMicStreaming && target != AppMode.TRANSFER && target != AppMode.CLIPBOARD) {
             stopSystemMic("mode_switch")
         }
         if (_state.value.speechListening) {
@@ -937,15 +1007,29 @@ class AppController(context: Context) {
             onPartial = { partial -> _state.update { it.copy(speechPartial = partial) } },
             onFinal = { finalText ->
                 if (finalText.isNotEmpty()) {
+                    val transformed = SubjectSpeechEngine.transform(
+                        rawText = finalText,
+                        subject = _state.value.subjectMode,
+                        format = _state.value.formulaFormat,
+                        customRules = _state.value.subjectDictRules
+                    )
+                    val piece = transformed.convertedText
                     val cur = _state.value.draftText
-                    val merged = if (cur.isEmpty()) finalText else if (cur.endsWith("\n")) "$cur$finalText" else "$cur\n$finalText"
+                    val merged = if (cur.isEmpty()) piece else if (cur.endsWith("\n")) "$cur$piece" else "$cur\n$piece"
                     updateDraftText(merged)
+                    _state.update {
+                        it.copy(
+                            lastDraftRaw = finalText,
+                            lastDraftConverted = piece,
+                            lastDetectedSubject = transformed.detectedSubject
+                        )
+                    }
                 }
                 _state.update {
                     it.copy(
                         speechListening = false,
                         speechPartial = "",
-                        textBanner = if (finalText.isNotEmpty()) "听写完成，可编辑修改后再点「发到电脑」" else "未识别到语音内容"
+                        textBanner = if (finalText.isNotEmpty()) "听写并按「${_state.value.subjectMode.shortLabel}/${_state.value.formulaFormat.shortLabel}」转换完成，可编辑或还原原文后发送" else "未识别到语音内容"
                     )
                 }
             },
@@ -1014,12 +1098,17 @@ class AppController(context: Context) {
         _state.update { it.copy(transfers = trimmed, activeTransferCount = activeTransferIds.size) }
     }
 
-    private fun updateTransferRecord(id: String, transform: (TransferRecord) -> TransferRecord) {
+    private fun updateTransferRecord(
+        id: String,
+        persist: Boolean = false,
+        transform: (TransferRecord) -> TransferRecord
+    ) {
         val list = _state.value.transfers.toMutableList()
         val idx = list.indexOfFirst { it.id == id }
         if (idx < 0) return
         list[idx] = transform(list[idx])
-        transferStore.saveAll(list)
+        // 风险 7 修复：进度刷新仅更新内存 StateFlow，绝不在每次进度回调全量序列化落盘
+        if (persist) transferStore.saveAll(list)
         _state.update { it.copy(transfers = list, activeTransferCount = activeTransferIds.size) }
     }
 
@@ -1029,6 +1118,17 @@ class AppController(context: Context) {
         if (!active) checkDeferredUpdateInstall()
     }
 
+    private fun isClipboardPaused(): Boolean {
+        val until = _state.value.clipboardPausedUntil
+        if (until == -1L) return true
+        if (until > 0L && System.currentTimeMillis() < until) return true
+        if (until > 0L && System.currentTimeMillis() >= until) {
+            prefs.edit().putLong("clip_paused_until", 0L).apply()
+            _state.update { it.copy(clipboardPausedUntil = 0L) }
+        }
+        return false
+    }
+
     private fun handleIncomingTransferFromPc(rec: TransferRecord) {
         val exists = _state.value.transfers.find { it.id == rec.id }
         if (exists != null && exists.status == TransferStatus.DONE && (rec.kind == TransferKind.TEXT || !exists.localPath.isNullOrBlank())) {
@@ -1036,6 +1136,21 @@ class AppController(context: Context) {
         }
         upsertTransferRecord(rec)
         if (rec.kind == TransferKind.TEXT) {
+            val txt = rec.text.orEmpty()
+            if (txt.isNotEmpty() && _state.value.clipboardSyncPcToPhone && !isClipboardPaused()) {
+                val pcName = _state.value.pairedHost?.pcName ?: "Windows 电脑"
+                clipboardDb.recordText(
+                    text = txt,
+                    sourceDevice = pcName,
+                    origin = "pc_to_phone",
+                    maxItems = _state.value.clipboardMaxItems,
+                    retentionDays = _state.value.clipboardRetentionDays
+                )
+                refreshClipboardList()
+                if (_state.value.clipboardNotifEnabled) {
+                    ClipboardQuickNotification.show(appContext, txt)
+                }
+            }
             _state.update { it.copy(transferBanner = "收到电脑复制的文字，点「复制」即可去微信粘贴") }
             return
         }
@@ -1045,28 +1160,29 @@ class AppController(context: Context) {
 
     private fun startDownloadFromPc(rec: TransferRecord) {
         val host = (_state.value.authState as? PairedAuthState.Authorized)?.host ?: run {
-            updateTransferRecord(rec.id) { it.copy(status = TransferStatus.ERROR, error = "当前未配对电脑") }
+            updateTransferRecord(rec.id, persist = true) { it.copy(status = TransferStatus.ERROR, error = "当前未配对电脑") }
             return
         }
         val path = rec.downloadPath
         if (path.isNullOrBlank()) {
-            updateTransferRecord(rec.id) { it.copy(status = TransferStatus.ERROR, error = "缺少电脑端下载地址") }
+            updateTransferRecord(rec.id, persist = true) { it.copy(status = TransferStatus.ERROR, error = "缺少电脑端下载地址") }
             return
         }
         markTransferActive(rec.id, true)
-        updateTransferRecord(rec.id) { it.copy(status = TransferStatus.TRANSFERRING, error = null) }
+        updateTransferRecord(rec.id, persist = true) { it.copy(status = TransferStatus.TRANSFERRING, error = null) }
 
         scope.launch {
             val desiredName = rec.fileName ?: if (rec.kind == TransferKind.IMAGE) "screenshot_${System.currentTimeMillis()}.png" else "file_${System.currentTimeMillis()}.bin"
             val result = TransferHttpClient.downloadToUniqueFile(
                 host = host,
+                transferId = rec.id,
                 downloadPath = path,
                 targetDir = transferStore.receiveDir,
                 desiredFileName = desiredName,
                 expectedSize = rec.size,
                 onProgress = { transferred, total ->
                     scope.launch {
-                        updateTransferRecord(rec.id) { cur ->
+                        updateTransferRecord(rec.id, persist = false) { cur ->
                             cur.copy(
                                 status = TransferStatus.TRANSFERRING,
                                 transferredBytes = transferred,
@@ -1080,7 +1196,7 @@ class AppController(context: Context) {
             markTransferActive(rec.id, false)
             if (result.isSuccess) {
                 val dl = result.getOrThrow()
-                updateTransferRecord(rec.id) { cur ->
+                updateTransferRecord(rec.id, persist = true) { cur ->
                     cur.copy(
                         status = TransferStatus.DONE,
                         fileName = dl.localFile.name,
@@ -1089,6 +1205,18 @@ class AppController(context: Context) {
                         localPath = dl.localFile.absolutePath,
                         error = null
                     )
+                }
+                if (rec.kind == TransferKind.IMAGE && _state.value.clipboardSyncPcToPhone && !isClipboardPaused()) {
+                    val pcName = _state.value.pairedHost?.pcName ?: "Windows 电脑"
+                    clipboardDb.recordImageFile(
+                        sourceFile = dl.localFile,
+                        mimeType = rec.mimeType,
+                        sourceDevice = pcName,
+                        origin = "pc_to_phone",
+                        maxItems = _state.value.clipboardMaxItems,
+                        retentionDays = _state.value.clipboardRetentionDays
+                    )
+                    refreshClipboardList()
                 }
                 lan.sendTransferProgress(rec.id, TransferStatus.DONE, dl.size, dl.size)
                 _state.update {
@@ -1102,7 +1230,7 @@ class AppController(context: Context) {
                 }
             } else {
                 val err = result.exceptionOrNull()?.message ?: "下载失败"
-                updateTransferRecord(rec.id) { cur ->
+                updateTransferRecord(rec.id, persist = true) { cur ->
                     cur.copy(status = TransferStatus.ERROR, error = err)
                 }
                 lan.sendTransferProgress(rec.id, TransferStatus.ERROR, rec.transferredBytes, rec.size, err)
@@ -1114,19 +1242,52 @@ class AppController(context: Context) {
     /**
      * 手机 → 电脑：从手机剪贴板发送文字，或系统「分享 → Saydra Link」传入文字。
      */
-    fun sendTransferTextToPc(text: String, source: String = "clipboard", existingId: String? = null) {
+    fun sendTransferTextToPc(
+        text: String,
+        source: String = "clipboard",
+        existingId: String? = null,
+        bypassPrivacyCheck: Boolean = false
+    ) {
         val clean = text
         if (clean.isEmpty()) {
-            _state.update { it.copy(transferBanner = "剪贴板为空，请先复制文字再发送") }
+            _state.update { it.copy(transferBanner = "剪贴板为空，请先复制文字再发送", clipboardBanner = "剪贴板为空") }
+            return
+        }
+        if (!bypassPrivacyCheck && source == "clipboard" && _state.value.clipboardSensitiveFilter) {
+            val sensitive = ClipboardPrivacy.detectSensitiveReason(clean)
+            if (sensitive != null) {
+                _state.update {
+                    it.copy(
+                        transferBanner = "检测到疑似敏感内容（$sensitive），已拦截自动发送与历史记录",
+                        clipboardBanner = "已跳过敏感内容（$sensitive）；如需发送请关闭敏感过滤后手动重试"
+                    )
+                }
+                return
+            }
+        }
+        if (source == "clipboard" && isClipboardPaused() && !bypassPrivacyCheck) {
+            _state.update { it.copy(clipboardBanner = "当前处于暂停同步状态，请先恢复同步再发送") }
+            return
+        }
+        if (!_state.value.clipboardSyncPhoneToPc && source == "clipboard" && !bypassPrivacyCheck) {
+            _state.update { it.copy(clipboardBanner = "已关闭「手机 → 电脑」剪贴板同步开关") }
             return
         }
         val id = existingId ?: UUID.randomUUID().toString()
         val byteLen = clean.toByteArray(Charsets.UTF_8).size.toLong()
         val host = (_state.value.authState as? PairedAuthState.Authorized)?.host
         if (host == null) {
-            _state.update { it.copy(transferBanner = "尚未配对电脑，请先扫码配对") }
+            _state.update { it.copy(transferBanner = "尚未配对电脑，请先扫码配对", clipboardBanner = "尚未配对电脑") }
             return
         }
+        clipboardDb.recordText(
+            text = clean,
+            sourceDevice = "本机手机",
+            origin = "phone_to_pc",
+            maxItems = _state.value.clipboardMaxItems,
+            retentionDays = _state.value.clipboardRetentionDays
+        )
+        refreshClipboardList()
         val rec = TransferRecord(
             id = id,
             direction = TransferDirection.PHONE_TO_PC,
@@ -1147,8 +1308,10 @@ class AppController(context: Context) {
         }
         val sent = lan.sendTransferText(id, clean, source)
         if (!sent) {
-            updateTransferRecord(id) { it.copy(status = TransferStatus.ERROR, error = "发送失败，连接可能已断开") }
+            updateTransferRecord(id, persist = true) { it.copy(status = TransferStatus.ERROR, error = "发送失败，连接可能已断开") }
             _state.update { it.copy(transferBanner = "文字发送失败，可点击重试") }
+        } else {
+            _state.update { it.copy(clipboardBanner = "已发送到电脑") }
         }
     }
 
@@ -1248,11 +1411,11 @@ class AppController(context: Context) {
 
     private fun startUploadToPc(rec: TransferRecord) {
         val host = (_state.value.authState as? PairedAuthState.Authorized)?.host ?: run {
-            updateTransferRecord(rec.id) { it.copy(status = TransferStatus.ERROR, error = "当前未配对电脑") }
+            updateTransferRecord(rec.id, persist = true) { it.copy(status = TransferStatus.ERROR, error = "当前未配对电脑") }
             return
         }
         markTransferActive(rec.id, true)
-        updateTransferRecord(rec.id) { it.copy(status = TransferStatus.TRANSFERRING, error = null) }
+        updateTransferRecord(rec.id, persist = true) { it.copy(status = TransferStatus.TRANSFERRING, error = null) }
 
         scope.launch {
             val localFile = rec.localPath?.let { File(it) }?.takeIf { it.exists() }
@@ -1270,7 +1433,7 @@ class AppController(context: Context) {
                 localFile = localFile,
                 onProgress = { transferred, total ->
                     scope.launch {
-                        updateTransferRecord(rec.id) { cur ->
+                        updateTransferRecord(rec.id, persist = false) { cur ->
                             cur.copy(
                                 status = TransferStatus.TRANSFERRING,
                                 transferredBytes = transferred,
@@ -1283,7 +1446,7 @@ class AppController(context: Context) {
             markTransferActive(rec.id, false)
             if (result.isSuccess) {
                 val up = result.getOrThrow()
-                updateTransferRecord(rec.id) { cur ->
+                updateTransferRecord(rec.id, persist = true) { cur ->
                     cur.copy(
                         status = TransferStatus.DONE,
                         size = up.size,
@@ -1294,7 +1457,7 @@ class AppController(context: Context) {
                 _state.update { it.copy(transferBanner = "已发送 ${up.serverFileName} 到电脑") }
             } else {
                 val err = result.exceptionOrNull()?.message ?: "上传失败"
-                updateTransferRecord(rec.id) { cur ->
+                updateTransferRecord(rec.id, persist = true) { cur ->
                     cur.copy(status = TransferStatus.ERROR, error = err)
                 }
                 _state.update { it.copy(transferBanner = "发送 ${rec.fileName ?: "文件"} 失败：$err（可点重试）") }
@@ -1361,6 +1524,283 @@ class AppController(context: Context) {
 
     fun setTransferBanner(msg: String) {
         _state.update { it.copy(transferBanner = msg) }
+    }
+
+    // ---------- v0.5.0 万能剪贴板管理（SQLite 历史、分类、搜索、收藏置顶、批量删、暂停、隐私与快捷入口） ----------
+
+    fun refreshClipboardList() {
+        val cat = _state.value.clipboardCategory
+        val q = _state.value.clipboardSearch
+        val list = clipboardDb.query(cat, q, 250)
+        val stats = clipboardDb.getStats()
+        val latest = clipboardDb.latestFromPc()?.text
+        _state.update {
+            it.copy(
+                clipboardEntries = list,
+                clipboardStats = stats,
+                latestPcClipText = latest
+            )
+        }
+    }
+
+    fun setClipboardCategory(cat: ClipboardCategory) {
+        _state.update { it.copy(clipboardCategory = cat) }
+        refreshClipboardList()
+    }
+
+    fun setClipboardSearch(query: String) {
+        _state.update { it.copy(clipboardSearch = query) }
+        refreshClipboardList()
+    }
+
+    fun toggleClipboardFavorite(id: String) {
+        clipboardDb.toggleFavorite(id)
+        refreshClipboardList()
+    }
+
+    fun toggleClipboardPinned(id: String) {
+        clipboardDb.togglePinned(id)
+        refreshClipboardList()
+    }
+
+    fun deleteClipboardEntries(ids: Collection<String>) {
+        val n = clipboardDb.deleteIds(ids)
+        refreshClipboardList()
+        _state.update { it.copy(clipboardBanner = "已删除 $n 条剪贴板历史") }
+    }
+
+    fun clearClipboardHistoryKeepFavorites() {
+        val n = clipboardDb.clearHistory(keepFavorites = true)
+        refreshClipboardList()
+        _state.update { it.copy(clipboardBanner = "已清空 $n 条非收藏历史（收藏已保留）") }
+    }
+
+    fun cleanClipboardImageCache() {
+        val (files, bytes) = clipboardDb.cleanCache(includeNonFavImages = true)
+        refreshClipboardList()
+        _state.update { it.copy(clipboardBanner = "已清理 $files 张非收藏缓存图片，释放 ${bytes / 1024} KB") }
+    }
+
+    fun pauseClipboardSync(durationMs: Long) {
+        val until = if (durationMs < 0L) -1L else System.currentTimeMillis() + durationMs
+        prefs.edit().putLong("clip_paused_until", until).apply()
+        _state.update { it.copy(clipboardPausedUntil = until, clipboardBanner = "已暂停剪贴板同步") }
+    }
+
+    fun resumeClipboardSync() {
+        prefs.edit().putLong("clip_paused_until", 0L).apply()
+        _state.update { it.copy(clipboardPausedUntil = 0L, clipboardBanner = "已恢复剪贴板同步（断线/暂停期间内容不补发）") }
+    }
+
+    fun setClipboardSensitiveFilter(enabled: Boolean) {
+        prefs.edit().putBoolean("clip_sensitive_filter", enabled).apply()
+        _state.update { it.copy(clipboardSensitiveFilter = enabled) }
+    }
+
+    fun setClipboardSyncDirections(pcToPhone: Boolean, phoneToPc: Boolean) {
+        prefs.edit()
+            .putBoolean("clip_sync_pc_to_phone", pcToPhone)
+            .putBoolean("clip_sync_phone_to_pc", phoneToPc)
+            .apply()
+        _state.update { it.copy(clipboardSyncPcToPhone = pcToPhone, clipboardSyncPhoneToPc = phoneToPc) }
+    }
+
+    fun updateClipboardRetention(maxItems: Int, retentionDays: Int) {
+        val cap = maxItems.coerceIn(20, 5000)
+        val days = retentionDays.coerceIn(0, 3650)
+        prefs.edit().putInt("clip_max_items", cap).putInt("clip_retention_days", days).apply()
+        clipboardDb.prune(cap, days)
+        _state.update { it.copy(clipboardMaxItems = cap, clipboardRetentionDays = days) }
+        refreshClipboardList()
+    }
+
+    fun setClipboardNotificationEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("clip_notif_enabled", enabled).apply()
+        _state.update { it.copy(clipboardNotifEnabled = enabled) }
+        if (enabled) ClipboardQuickNotification.show(appContext, _state.value.latestPcClipText)
+        else ClipboardQuickNotification.hide(appContext)
+    }
+
+    fun setClipboardOverlayEnabled(enabled: Boolean): Boolean {
+        if (!enabled) {
+            FloatingClipboardOverlay.hide(appContext)
+            _state.update { it.copy(clipboardOverlayEnabled = false, clipboardBanner = "已关闭悬浮窗快捷入口") }
+            return true
+        }
+        if (!FloatingClipboardOverlay.canDraw(appContext)) {
+            _state.update { it.copy(clipboardBanner = "需要授予悬浮窗权限才能开启快捷悬浮球") }
+            return false
+        }
+        val ok = FloatingClipboardOverlay.show(appContext)
+        _state.update { it.copy(clipboardOverlayEnabled = ok) }
+        return ok
+    }
+
+    fun resendClipboardEntryToPc(entry: ClipboardEntry) {
+        if (entry.kind == "image" && !entry.imagePath.isNullOrBlank()) {
+            val f = File(entry.imagePath)
+            if (f.exists()) {
+                val rec = TransferRecord(
+                    id = UUID.randomUUID().toString(),
+                    direction = TransferDirection.PHONE_TO_PC,
+                    kind = TransferKind.IMAGE,
+                    status = TransferStatus.PENDING,
+                    createdAt = System.currentTimeMillis(),
+                    fileName = f.name,
+                    mimeType = entry.mimeType ?: "image/png",
+                    size = f.length(),
+                    localPath = f.absolutePath,
+                    source = "clipboard"
+                )
+                upsertTransferRecord(rec)
+                startUploadToPc(rec)
+                _state.update { it.copy(clipboardBanner = "正在重发图片到电脑…") }
+            }
+            return
+        }
+        val txt = entry.text.orEmpty()
+        if (txt.isNotEmpty()) {
+            // 支持手动重新发送相同内容（绕过自动去重拦截）
+            sendTransferTextToPc(txt, source = "clipboard", bypassPrivacyCheck = true)
+        }
+    }
+
+    fun saveClipboardImageToGallery(entry: ClipboardEntry) {
+        val p = entry.imagePath ?: return
+        val f = File(p)
+        if (!f.exists()) return
+        scope.launch(Dispatchers.IO) {
+            val res = transferStore.exportToPublicStorage(f, f.name, entry.mimeType ?: "image/png", asImage = true)
+            withContext(Dispatchers.Main) {
+                _state.update { it.copy(clipboardBanner = res.getOrElse { e -> "保存失败：${e.message}" }) }
+            }
+        }
+    }
+
+    // ---------- v0.5.0 学科语音输入模式与个人词典同步 ----------
+
+    fun setSubjectMode(mode: SubjectMode) {
+        prefs.edit().putString("subject_mode", mode.wireValue).apply()
+        _state.update { it.copy(subjectMode = mode) }
+    }
+
+    fun setFormulaFormat(format: FormulaOutputFormat) {
+        prefs.edit().putString("formula_format", format.wireValue).apply()
+        _state.update { it.copy(formulaFormat = format) }
+    }
+
+    fun applySubjectTransformToDraft() {
+        val raw = _state.value.draftText
+        if (raw.isBlank()) return
+        val out = SubjectSpeechEngine.transform(
+            rawText = raw,
+            subject = _state.value.subjectMode,
+            format = _state.value.formulaFormat,
+            customRules = _state.value.subjectDictRules
+        )
+        updateDraftText(out.convertedText)
+        _state.update {
+            it.copy(
+                lastDraftRaw = raw,
+                lastDraftConverted = out.convertedText,
+                lastDetectedSubject = out.detectedSubject,
+                textBanner = "已按「${out.detectedSubject.shortLabel} / ${_state.value.formulaFormat.shortLabel}」完成本地学科转换"
+            )
+        }
+    }
+
+    fun restoreDraftRaw() {
+        val raw = _state.value.lastDraftRaw
+        if (raw.isNotEmpty()) {
+            updateDraftText(raw)
+            _state.update { it.copy(textBanner = "已恢复转换前原文") }
+        }
+    }
+
+    private fun loadDictRulesFromPrefs(): List<SubjectDictRule> {
+        val raw = prefs.getString("subject_dict_rules", null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val subArr = o.optJSONArray("subjects")
+                    val subs = buildList {
+                        if (subArr != null) {
+                            for (j in 0 until subArr.length()) {
+                                subArr.optString(j).takeIf { it.isNotBlank() && it != "all" }?.let { add(it) }
+                            }
+                        }
+                    }
+                    add(
+                        SubjectDictRule(
+                            id = o.optString("id", "r-$i"),
+                            from = o.optString("from"),
+                            to = o.optString("to"),
+                            subjects = subs,
+                            caseSensitive = o.optBoolean("caseSensitive", false),
+                            enabled = o.optBoolean("enabled", true),
+                            priority = o.optInt("priority", 10)
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun mergeIncomingDictRules(rawJson: String) {
+        val incoming = runCatching {
+            val arr = JSONArray(rawJson)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val from = o.optString("from").trim()
+                    val to = o.optString("to").trim()
+                    if (from.isEmpty() || to.isEmpty()) continue
+                    val subArr = o.optJSONArray("subjects")
+                    val subs = buildList {
+                        if (subArr != null) {
+                            for (j in 0 until subArr.length()) {
+                                subArr.optString(j).takeIf { it.isNotBlank() && it != "all" }?.let { add(it) }
+                            }
+                        }
+                    }
+                    add(
+                        SubjectDictRule(
+                            id = o.optString("id", "sync-$i"),
+                            from = from,
+                            to = to,
+                            subjects = subs,
+                            caseSensitive = o.optBoolean("caseSensitive", false),
+                            enabled = o.optBoolean("enabled", true),
+                            priority = o.optInt("priority", 10)
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+        if (incoming.isEmpty()) return
+        val merged = linkedMapOf<String, SubjectDictRule>()
+        for (r in _state.value.subjectDictRules) merged["${r.from.lowercase()}|${r.subjects.joinToString(",")}"] = r
+        for (r in incoming) merged["${r.from.lowercase()}|${r.subjects.joinToString(",")}"] = r
+        val finalList = merged.values.toList()
+        val serialized = JSONArray().apply {
+            for (r in finalList) {
+                put(
+                    JSONObject().apply {
+                        put("id", r.id)
+                        put("from", r.from)
+                        put("to", r.to)
+                        put("subjects", JSONArray(r.subjects))
+                        put("caseSensitive", r.caseSensitive)
+                        put("enabled", r.enabled)
+                        put("priority", r.priority)
+                    }
+                )
+            }
+        }.toString()
+        prefs.edit().putString("subject_dict_rules", serialized).apply()
+        _state.update { it.copy(subjectDictRules = finalList, textBanner = "已从电脑同步 ${incoming.size} 条学科纠错规则") }
     }
 
     // ---------- 应用内更新（独立 HTTPS 发布源 + 录音/传文件延后安装）与加密迁移 ----------
@@ -1546,10 +1986,12 @@ class AppController(context: Context) {
     fun release() {
         networkMonitor.stop()
         SystemMicForegroundService.onStopFromNotification = null
+        FloatingClipboardOverlay.hide(appContext)
         cancelMicRecording("app_destroy")
         stopSystemMic("app_destroy")
         speech.destroy()
         lan.disconnect(clearHost = false)
+        clipboardDb.close()
         scope.cancel()
     }
 

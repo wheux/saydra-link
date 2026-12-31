@@ -65,7 +65,7 @@ export type Appearance = 'light' | 'dark' | 'system'
 export type ShortcutTarget = 'dictate' | 'translate' | 'ask' | 'pasteLast'
 export type CaptureResult = { ok: true; keys: Shortcut } | { ok: false; error: string } | null // null = cancelled
 
-export type HubPage = 'home' | 'transfer' | 'history' | 'dictionary'
+export type HubPage = 'home' | 'clipboard' | 'transfer' | 'history' | 'dictionary'
 // welcome: first-run guide; permissions: macOS only, when one was lost after setup
 export type HubRoute = HubPage | 'settings' | 'models' | 'about' | 'welcome' | 'permissions'
 
@@ -127,4 +127,4 @@ export const HUB = {
   updateChanged: 'hub:update-changed'
 } as const
 
-export type HubChange = 'history' | 'dictionary' | 'settings' | 'transfer'
+export type HubChange = 'history' | 'dictionary' | 'settings' | 'transfer' | 'clipboard' | 'speech'

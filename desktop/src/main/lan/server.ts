@@ -76,6 +76,8 @@ export interface LanServerCallbacks {
   onAudioLevel?: (level: number) => void
   onTransferStateChanged?: (state: TransferState) => void
   onTransferReceived?: (item: TransferItem) => void
+  onDictSyncReceived?: (rules: import('../../shared/speech-engine').SubjectDictRule[]) => void
+  onPhoneConnectedChanged?: (connected: boolean) => void
 }
 
 export interface LanServerOptions {
@@ -397,6 +399,19 @@ export class LanBridgeServer {
     return item
   }
 
+  /**
+   * 主动向已连接手机推送个人学科词典，实现双端词典同步。
+   */
+  pushDictRulesToPhone(rules: import('../../shared/speech-engine').SubjectDictRule[]): boolean {
+    if (!this.activeWs || this.activeWs.readyState !== WebSocket.OPEN) return false
+    this.sendJson(this.activeWs, {
+      type: 'dict.sync',
+      rules,
+      updatedAt: Date.now()
+    })
+    return true
+  }
+
   private pushTransferOfferToWs(ws: WebSocket, item: TransferItem): void {
     this.sendJson(ws, {
       type: 'transfer.item',
@@ -715,7 +730,18 @@ export class LanBridgeServer {
       }
     }
 
-    // 手机 → 电脑流式文件/图片上传（仅允许已配对设备，同名文件不覆盖）
+    // 查询大文件上传断点状态（用于 Phone → PC 断点续传校验原文件身份）
+    if (req.method === 'GET' && url.startsWith('/api/v1/transfer/upload-status/')) {
+      const device = this.authenticateHttpRequest(req, res)
+      if (!device) return
+      const id = decodeURIComponent(url.slice('/api/v1/transfer/upload-status/'.length)).trim()
+      if (!id || id.includes('/') || id.includes('\\')) {
+        return writeJson(res, 400, { error: '无效的传输标识' })
+      }
+      return writeJson(res, 200, this.transfers.getUploadResumeStatus(id))
+    }
+
+    // 手机 → 电脑流式文件/图片上传（仅允许已配对设备，原子防同名覆盖，支持断点续传与 SHA-256 完整性校验）
     if (req.method === 'POST' && url === '/api/v1/transfer/upload') {
       const device = this.authenticateHttpRequest(req, res)
       if (!device) return
@@ -731,6 +757,9 @@ export class LanBridgeServer {
       }
       const mimeType = String(req.headers['x-mime-type'] ?? req.headers['content-type'] ?? '').trim()
       const expectedSize = Number(req.headers['x-file-size'] ?? req.headers['content-length'] ?? 0) || 0
+      const expectedSha256 = String(req.headers['x-file-sha256'] ?? '').trim().toLowerCase() || undefined
+      const uploadOffset = Number(req.headers['x-upload-offset'] ?? 0) || 0
+      const fileFingerprint = String(req.headers['x-file-fingerprint'] ?? '').trim() || undefined
       const kindHeader = String(req.headers['x-transfer-kind'] ?? '').trim()
       const kindHint: TransferKind | undefined =
         kindHeader === 'image' ? 'image' : kindHeader === 'file' ? 'file' : undefined
@@ -739,11 +768,14 @@ export class LanBridgeServer {
         sourceHeader === 'share' ? 'share' : sourceHeader === 'clipboard' ? 'clipboard' : 'manual'
 
       try {
-        const { item, duplicate } = await this.transfers.receiveUploadStream({
+        const { item, duplicate, sha256 } = await this.transfers.receiveUploadStream({
           id: transferId,
           rawFileName,
           mimeType,
           expectedSize,
+          expectedSha256,
+          uploadOffset,
+          fileFingerprint,
           kindHint,
           source,
           deviceId: device.id,
@@ -757,18 +789,20 @@ export class LanBridgeServer {
           id: item.id,
           fileName: item.fileName,
           size: item.size,
+          sha256,
           mimeType: item.mimeType,
           kind: item.kind
         })
-      } catch (err) {
-        return writeJson(res, 400, {
+      } catch (err: any) {
+        const status = typeof err?.statusCode === 'number' ? err.statusCode : 400
+        return writeJson(res, status, {
           ok: false,
           error: err instanceof Error ? err.message : '文件接收失败'
         })
       }
     }
 
-    // 电脑 → 手机流式文件/截图下载（仅允许已配对设备，严禁任意路径读取）
+    // 电脑 → 手机流式文件/截图下载（仅允许已配对设备，支持 Range 断点续传与 X-File-Sha256 校验）
     if (req.method === 'GET' && url.startsWith('/api/v1/transfer/download/')) {
       const device = this.authenticateHttpRequest(req, res)
       if (!device) return
@@ -776,24 +810,69 @@ export class LanBridgeServer {
       if (!id || id.includes('/') || id.includes('\\')) {
         return writeJson(res, 400, { error: '无效的文件标识' })
       }
-      const found = this.transfers.resolveDownloadableItem(id)
+      const found = await this.transfers.resolveDownloadableItem(id)
       if (!found) {
         return writeJson(res, 404, { error: '文件不存在或已失效' })
       }
 
+      // 校验可选原文件指纹头：如果客户端带了 X-Expected-Fingerprint 且与当前文件不符，返回 409 拒绝脏断点续传
+      const expectedFp = String(req.headers['x-expected-fingerprint'] ?? '').trim()
+      if (expectedFp && expectedFp !== found.fingerprint) {
+        return writeJson(res, 409, {
+          error: '文件已变动，断点与原文件身份不匹配',
+          fingerprint: found.fingerprint
+        })
+      }
+
+      const rangeHeader = String(req.headers.range ?? '').trim()
+      let start = 0
+      let end = Math.max(0, found.size - 1)
+      let isPartial = false
+      if (rangeHeader && found.size > 0) {
+        const m = /^bytes=(\d+)-(\d*)$/i.exec(rangeHeader)
+        if (!m) {
+          res.writeHead(416, { 'Content-Range': `bytes */${found.size}` })
+          res.end()
+          return
+        }
+        start = Number(m[1])
+        end = m[2] ? Math.min(Number(m[2]), found.size - 1) : found.size - 1
+        if (start >= found.size || start > end) {
+          res.writeHead(416, { 'Content-Range': `bytes */${found.size}` })
+          res.end()
+          return
+        }
+        isPartial = true
+      }
+
+      const chunkLength = found.size === 0 ? 0 : end - start + 1
       this.transfers.markPcDownloadStarted(id)
-      res.writeHead(200, {
+      const headers: Record<string, string | number> = {
         'Content-Type': found.mimeType,
-        'Content-Length': found.size,
+        'Content-Length': chunkLength,
+        'Accept-Ranges': 'bytes',
         'X-File-Name': encodeURIComponent(found.fileName),
+        'X-File-Size': found.size,
+        'X-File-Sha256': found.sha256,
+        'X-File-Fingerprint': found.fingerprint,
         'X-Transfer-Id': id,
         'Cache-Control': 'no-store'
-      })
+      }
+      if (isPartial) {
+        headers['Content-Range'] = `bytes ${start}-${end}/${found.size}`
+      }
+      res.writeHead(isPartial ? 206 : 200, headers)
 
-      let sent = 0
+      if (found.size === 0) {
+        this.transfers.markPcDownloadEnded(id, true, 0)
+        res.end()
+        return
+      }
+
+      let sent = start
       let lastEmit = 0
       let finalized = false
-      const rs = createReadStream(found.filePath)
+      const rs = createReadStream(found.filePath, { start, end })
       const finish = (ok: boolean, err?: string) => {
         if (finalized) return
         finalized = true
@@ -802,7 +881,7 @@ export class LanBridgeServer {
       rs.on('data', (chunk: Buffer | string) => {
         sent += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length
         const now = Date.now()
-        if (now - lastEmit >= 120) {
+        if (now - lastEmit >= 180) {
           lastEmit = now
           this.transfers.updateProgress(id, { transferredBytes: sent, status: 'transferring' }, false)
         }
@@ -888,6 +967,7 @@ export class LanBridgeServer {
     ws.on('error', () => this.cleanupSocket(ws, false))
 
     this.pushHelloState()
+    this.opts.callbacks.onPhoneConnectedChanged?.(true)
     this.emitStatus()
   }
 
@@ -922,6 +1002,7 @@ export class LanBridgeServer {
       }
     }
     this.activeSource = 'idle'
+    this.opts.callbacks.onPhoneConnectedChanged?.(false)
     this.emitStatus()
   }
 
@@ -1009,6 +1090,12 @@ export class LanBridgeServer {
 
       case 'transfer.progress':
         this.onTransferProgress(msg)
+        return
+
+      case 'dict.sync':
+        if (Array.isArray(msg.rules)) {
+          this.opts.callbacks.onDictSyncReceived?.(msg.rules)
+        }
         return
 
       case 'audio.start':

@@ -10,15 +10,18 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.saydralink.app.MainActivity
 
 /**
  * 「电脑通用麦克风」模式专属前台服务：
- * - 锁屏或切到后台时保持稳定采集，同时在通知栏展示清晰可见的录音状态与一键「停止收音」按钮。
- * - 仅在通用麦克风模式启动，停止/切模式/断线/撤销授权时立刻停止并清除通知。
+ * - 修复风险 10：持有带安全超时上限的 PARTIAL_WAKE_LOCK 防止锁屏 CPU 休眠断流；
+ *   在停止、划掉后台任务（onTaskRemoved）或服务销毁（onDestroy）时必定释放 WakeLock 与麦克风回调。
  */
 class SystemMicForegroundService : Service() {
+
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -31,6 +34,7 @@ class SystemMicForegroundService : Service() {
 
         val pcName = intent?.getStringExtra(EXTRA_PC_NAME).orEmpty().ifBlank { "Windows 电脑" }
         ensureChannel()
+        acquireWakeLock()
         val notification = buildNotification(pcName)
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -46,12 +50,41 @@ class SystemMicForegroundService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        // 用户从最近任务划掉应用时及时回调停麦并释放所有系统资源
+        onStopFromNotification?.invoke()
+        stopSelfSafely()
+    }
+
     override fun onDestroy() {
+        releaseWakeLock()
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         super.onDestroy()
-        stopForeground(STOP_FOREGROUND_REMOVE)
+    }
+
+    private fun acquireWakeLock() {
+        runCatching {
+            if (wakeLock?.isHeld == true) return
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SaydraLink:SystemMicLock").apply {
+                setReferenceCounted(false)
+                // 单次最长持有 2 小时安全兜底，避免异常时永久耗电
+                acquire(2L * 60L * 60L * 1000L)
+            }
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            val wl = wakeLock
+            wakeLock = null
+            if (wl != null && wl.isHeld) wl.release()
+        }
     }
 
     private fun stopSelfSafely() {
+        releaseWakeLock()
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf()
     }
@@ -97,7 +130,7 @@ class SystemMicForegroundService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle("Saydra Link · 电脑通用麦克风收音中")
-            .setContentText("正在向 $pcName 供音（供其他 Windows 程序使用，锁屏不中断）")
+            .setContentText("正在向 $pcName 供音（锁屏不中断，点击按钮可随时停止）")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openPending)

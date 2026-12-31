@@ -17,7 +17,9 @@ import {
   type VoiceStats
 } from '../shared/types'
 import {
+  CLIPBOARD_IPC,
   LAN_IPC,
+  SPEECH_IPC,
   TRANSFER_IPC,
   type ActivePairingSession,
   type LanStatus,
@@ -25,6 +27,16 @@ import {
   type TransferState,
   type VirtualAudioDeviceInfo
 } from '../shared/lan-types'
+import type { ModelHotwordCapability } from '../shared/hotwords'
+import type { FormulaOutputFormat, SubjectDictRule, SubjectMode } from '../shared/speech-engine'
+import type {
+  ClipboardCacheStats,
+  ClipboardHistoryItem,
+  ClipboardQuery,
+  SpeechResultSnapshot,
+  SubjectSpeechConfig,
+  UniversalClipboardConfig
+} from '../shared/v050-types'
 import {
   HUB,
   type AppInfo,
@@ -161,7 +173,56 @@ const api = {
     ipcRenderer.invoke(TRANSFER_IPC.chooseReceiveDir),
   transferResetReceiveDir: (): Promise<TransferState | null> => ipcRenderer.invoke(TRANSFER_IPC.resetReceiveDir),
   transferReadImagePreview: (id: string): Promise<string | null> =>
-    ipcRenderer.invoke(TRANSFER_IPC.readImagePreview, id)
+    ipcRenderer.invoke(TRANSFER_IPC.readImagePreview, id),
+  // v0.5.0 万能剪贴板
+  clipboardList: (query?: ClipboardQuery): Promise<ClipboardHistoryItem[]> =>
+    ipcRenderer.invoke(CLIPBOARD_IPC.list, query),
+  clipboardStats: (): Promise<ClipboardCacheStats | null> => ipcRenderer.invoke(CLIPBOARD_IPC.stats),
+  onClipboardChanged: (cb: () => void) => on(CLIPBOARD_IPC.changed, cb),
+  onClipboardOpenPanel: (cb: () => void) => on(CLIPBOARD_IPC.openPanel, cb),
+  clipboardCopyOnly: (id: string): Promise<boolean> => ipcRenderer.invoke(CLIPBOARD_IPC.copyOnly, id),
+  clipboardCopyAndPaste: (id: string): Promise<boolean> => ipcRenderer.invoke(CLIPBOARD_IPC.copyAndPaste, id),
+  clipboardSendToPhone: (id: string): Promise<Result> => ipcRenderer.invoke(CLIPBOARD_IPC.sendToPhone, id),
+  clipboardSendCurrentToPhone: (): Promise<Result> => ipcRenderer.invoke(CLIPBOARD_IPC.sendCurrentToPhone),
+  clipboardToggleFavorite: (id: string): Promise<ClipboardHistoryItem | null> =>
+    ipcRenderer.invoke(CLIPBOARD_IPC.toggleFavorite, id),
+  clipboardTogglePinned: (id: string): Promise<ClipboardHistoryItem | null> =>
+    ipcRenderer.invoke(CLIPBOARD_IPC.togglePinned, id),
+  clipboardDeleteIds: (ids: string[]): Promise<number> => ipcRenderer.invoke(CLIPBOARD_IPC.deleteIds, ids),
+  clipboardClearHistory: (keepFavorites?: boolean): Promise<number> =>
+    ipcRenderer.invoke(CLIPBOARD_IPC.clearHistory, keepFavorites),
+  clipboardCleanCache: (includeNonFavImages?: boolean): Promise<{ removedFiles: number; freedBytes: number }> =>
+    ipcRenderer.invoke(CLIPBOARD_IPC.cleanCache, includeNonFavImages),
+  clipboardSaveImageAs: (id: string): Promise<Result> => ipcRenderer.invoke(CLIPBOARD_IPC.saveImageAs, id),
+  clipboardReadImage: (id: string): Promise<string | null> => ipcRenderer.invoke(CLIPBOARD_IPC.readImage, id),
+  clipboardGetConfig: (): Promise<UniversalClipboardConfig> => ipcRenderer.invoke(CLIPBOARD_IPC.getConfig),
+  clipboardSaveConfig: (patch: Partial<UniversalClipboardConfig>): Promise<UniversalClipboardConfig> =>
+    ipcRenderer.invoke(CLIPBOARD_IPC.saveConfig, patch),
+  clipboardPauseSync: (durationMs: number | 'forever'): Promise<UniversalClipboardConfig> =>
+    ipcRenderer.invoke(CLIPBOARD_IPC.pauseSync, durationMs),
+  clipboardResumeSync: (): Promise<UniversalClipboardConfig> => ipcRenderer.invoke(CLIPBOARD_IPC.resumeSync),
+  clipboardClosePanel: () => ipcRenderer.send(CLIPBOARD_IPC.closePanel),
+  // v0.5.0 学科语音输入与词典增强
+  speechGetConfig: (): Promise<SubjectSpeechConfig> => ipcRenderer.invoke(SPEECH_IPC.getConfig),
+  speechSaveConfig: (patch: Partial<SubjectSpeechConfig>): Promise<SubjectSpeechConfig> =>
+    ipcRenderer.invoke(SPEECH_IPC.saveConfig, patch),
+  onSpeechConfigChanged: (cb: (cfg: SubjectSpeechConfig) => void) => on(SPEECH_IPC.configChanged, cb),
+  speechGetLastResult: (): Promise<SpeechResultSnapshot | null> => ipcRenderer.invoke(SPEECH_IPC.getLastResult),
+  onSpeechResultChanged: (cb: (snap: SpeechResultSnapshot | null) => void) => on(SPEECH_IPC.resultChanged, cb),
+  speechRetransform: (params: {
+    rawText: string
+    subject?: SubjectMode
+    format?: FormulaOutputFormat
+    useAi?: boolean
+  }): Promise<SpeechResultSnapshot> => ipcRenderer.invoke(SPEECH_IPC.retransform, params),
+  speechConfirmPaste: (text: string): Promise<Result> => ipcRenderer.invoke(SPEECH_IPC.confirmPaste, text),
+  speechRememberCorrection: (rule: Omit<SubjectDictRule, 'id'>): Promise<SubjectSpeechConfig> =>
+    ipcRenderer.invoke(SPEECH_IPC.rememberCorrection, rule),
+  speechSyncDictToPhone: (): Promise<Result> => ipcRenderer.invoke(SPEECH_IPC.syncDictToPhone),
+  speechListHotwordCapabilities: (): Promise<ModelHotwordCapability[]> =>
+    ipcRenderer.invoke(SPEECH_IPC.listHotwordCapabilities),
+  speechExportDictJson: (): Promise<Result> => ipcRenderer.invoke(SPEECH_IPC.exportDictJson),
+  speechImportDictJson: (): Promise<Result> => ipcRenderer.invoke(SPEECH_IPC.importDictJson)
 }
 
 export type ReaApi = typeof api

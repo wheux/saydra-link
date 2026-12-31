@@ -8,6 +8,7 @@ import type { AsrEngine, BailianAsrModel, CustomServicePublic, PublicSettings } 
 import { Button, Icon, IconButton, Segmented, Switch, type IconName } from '../ui'
 import { MicModal, Row, Section, ShortcutInput, TranslationLanguages } from './Controls'
 import { PhoneLinkPanel } from './PhoneLinkPanel'
+import { SubjectSpeechSettings } from './SubjectSpeechSettings'
 import { GROQ_KEYS_URL, KeyField, ModelPicker, ServiceSelect, TryRefine, useModelList, useSettingsState, type Save } from './ModelService'
 import { AI_SERVICES, customServiceTitle, OTHER_SERVICE, pickModel, serviceIdForUrl, serviceOf } from '../../../shared/ai-services'
 
@@ -58,6 +59,7 @@ function GeneralPage({ s, save }: { s: PublicSettings; save: Save }) {
           />
         </Row>
       </Section>
+      <SubjectSpeechSettings />
       <Section icon="volume" title="音频">
         <Row title="麦克风" description="录音输入设备；选「手机麦克风（局域网）」不占用本机或蓝牙耳机麦克风。">
           <Button variant="outline" class="mic-button" onClick={() => setMicOpen(true)}>

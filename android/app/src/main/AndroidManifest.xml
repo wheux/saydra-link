@@ -10,6 +10,9 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- 可选轻悬浮窗快捷发送入口（默认关闭，用户主动开启时引导授权） -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- 应用内更新下载新版 APK 后交给系统包安装器确认安装所需权限 -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
@@ -84,6 +87,23 @@
             android:name=".service.SystemMicForegroundService"
             android:exported="false"
             android:foregroundServiceType="microphone" />
+
+        <!-- Android 快捷设置磁贴：遵守系统后台剪贴板限制，最少操作拉起前台发送剪贴板 -->
+        <service
+            android:name=".service.ClipboardQuickTileService"
+            android:exported="true"
+            android:icon="@android:drawable/ic_menu_share"
+            android:label="发剪贴板到电脑"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- 通知栏一键复制电脑最新同步内容广播接收器 -->
+        <receiver
+            android:name=".service.ClipboardQuickActionReceiver"
+            android:exported="false" />
 
         <!-- ZXing 竖屏扫码 Activity -->
         <activity

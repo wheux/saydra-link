@@ -37,3 +37,15 @@
    - Windows 端采用独立原创 TypeScript + Chromium `AudioContext.setSinkId` + `AudioWorklet` 低延迟环形抖动缓冲器（`src/shared/jitter-buffer.ts`, `vmic-sink.worklet.ts`, `vmic-player.ts`），将 16 kHz PCM 定向路由到用户选定的虚拟播放端（如官方数字签名版 VB-CABLE 的 `CABLE Input`），绝不自动修改 Windows 默认设备；停止/切模式/断线/撤销授权时立刻清空缓冲恢复静音。
    - Android 端新增 `SystemMicForegroundService`（`foregroundServiceType="microphone"`）与常驻可见通知栏停止按钮，支持通用麦克风锁屏/切后台持续供音。
    - 合法合规声明：不私自打包或再分发 VB-CABLE 驱动（仅提供官方页 `https://vb-audio.com/Cable/` 引导与端点检测）；未复制任何 GPL 代码，不接广告 SDK，不依赖 WO Mic。
+
+
+## v0.5.0 更新记录与开源技术参考致谢
+
+1. **万能剪贴板与学科语音输入模式**
+   - 双端建立基于本地 SQLite + 独立图片文件缓存的万能剪贴板系统，配备敏感内容识别、系统敏感标记尊重、应用黑名单、临时暂停与合规快捷入口（Windows 全局快捷键、Android 快捷设置磁贴/通知栏入口/系统分享/可选悬浮窗）。
+   - 双端共享学科规则库 `shared-rules/subject-rules.json`，支持 6 学科（日常/数学/物理/化学/生物/智能）× 3 输出格式（Unicode/LaTeX/Markdown）、智能口语清理/去重/口误修正/自动排版、7 档个人风格、按前台应用自动切换规则与选中文字语音编辑。
+2. **三链路语音架构与 Speakmore（MIT License）参考致谢**
+   - 参考开源项目 [zephyr4123/speakmore](https://github.com/zephyr4123/speakmore)（MIT License）的公开源码与评测文档，吸收其三链路识别思想、不设 `temperature=0`、`<无人声>` 防静音幻觉、`<原文>` 标签隔离、多层热词能力矩阵与独立基准评测框架，结合 Saydra Link 自身跨设备与高中学科场景重新独立实现。
+   - 严格遵守 MIT 许可证，未依赖任何第三方私有服务、账号或未公开接口。
+3. **12 项源码稳定性与安全加固**
+   - 完成 Android 正式构建防静默回退 Debug 签名、Android 更新强校验 SHA-256、双向大文件断点续传与指纹身份匹配、独立大小与哈希完整性校验、排他原子防并发覆盖、进度广播节流不高频写盘、断线重连剪贴板基线刷新防旧内容补发、剪贴板读取失败指数退避重试与 Android 锁屏 `PARTIAL_WAKE_LOCK` 超时安全释放。

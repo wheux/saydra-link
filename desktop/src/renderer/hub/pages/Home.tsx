@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import type { DayActivity, HomeStats } from '../../../shared/hub'
 import type { ShortcutBindings } from '../../../shared/keys'
 import { durationParts, fmtNumber, KeyCaps, useCountUp } from '../ui'
+import { SubjectSpeechBar } from '../components/SubjectSpeechBar'
 
 const MONTHS = ['一月', '二月', '三月', '四月', '五月', '六月', '七月', '八月', '九月', '十月', '十一月', '十二月']
 const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
@@ -204,6 +205,7 @@ export function Home({ version }: { version: number }) {
   return (
     <div class="page home">
       <h1 class="page-title">说话，不要打字</h1>
+      <SubjectSpeechBar />
       <div class="home-columns">
         <div class="home-main">
           <div class="dotted-card">

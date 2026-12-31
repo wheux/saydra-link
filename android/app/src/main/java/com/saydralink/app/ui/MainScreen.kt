@@ -24,6 +24,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.HeadsetMic
 import androidx.compose.material.icons.filled.Link
@@ -43,6 +44,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -72,10 +74,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.saydralink.app.data.AppMode
 import com.saydralink.app.data.AppUpdateState
+import com.saydralink.app.data.ClipboardCategory
+import com.saydralink.app.data.ClipboardEntry
 import com.saydralink.app.data.ConnectionState
 import com.saydralink.app.data.PairedAuthState
 import com.saydralink.app.data.RefineMode
 import com.saydralink.app.data.TransferRecord
+import com.saydralink.app.speech.FormulaOutputFormat
+import com.saydralink.app.speech.SubjectMode
 
 @Composable
 fun MainScreen(
@@ -124,9 +130,28 @@ fun MainScreen(
     onDownloadUpdate: () -> Unit,
     onInstallDownloadedUpdate: () -> Unit,
     onExportMigration: (String) -> Unit,
-    onImportMigration: (String) -> Unit
+    onImportMigration: (String) -> Unit,
+    onSelectSubjectMode: (SubjectMode) -> Unit,
+    onSelectFormulaFormat: (FormulaOutputFormat) -> Unit,
+    onApplySubjectTransform: () -> Unit,
+    onRestoreDraftRaw: () -> Unit,
+    onClipboardCategoryChange: (ClipboardCategory) -> Unit,
+    onClipboardSearchChange: (String) -> Unit,
+    onClipboardToggleFavorite: (String) -> Unit,
+    onClipboardTogglePinned: (String) -> Unit,
+    onClipboardDeleteIds: (Set<String>) -> Unit,
+    onClipboardResendEntry: (ClipboardEntry) -> Unit,
+    onClipboardSaveImage: (ClipboardEntry) -> Unit,
+    onClipboardPauseSync: (Long) -> Unit,
+    onClipboardResumeSync: () -> Unit,
+    onClipboardToggleSensitive: (Boolean) -> Unit,
+    onClipboardToggleDirections: (Boolean, Boolean) -> Unit,
+    onClipboardToggleNotif: (Boolean) -> Unit,
+    onClipboardToggleOverlay: (Boolean) -> Unit,
+    onClipboardClearKeepFav: () -> Unit,
+    onClipboardCleanCache: () -> Unit
 ) {
-    Scaffold(containerColor = Color(0xFFF6F7FA)) { innerPadding ->
+    Scaffold(containerColor = MaterialTheme.colorScheme.background) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -172,9 +197,9 @@ fun MainScreen(
                 WarningCard(title = "凭据存储提醒", body = state.storageWarning)
             }
 
-            // 模式切换：保留三个语音/文字模式 + 剪贴板与互传（共用一次配对，切换绝不重新配对）
+            // 模式切换：保留三个语音/文字模式 + 万能剪贴板 + 文件互传（共用一次配对，切换绝不重新配对）
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                val modes = listOf(AppMode.MIC, AppMode.SYSTEM_MIC, AppMode.TEXT, AppMode.TRANSFER)
+                val modes = listOf(AppMode.MIC, AppMode.SYSTEM_MIC, AppMode.TEXT, AppMode.CLIPBOARD, AppMode.TRANSFER)
                 modes.forEachIndexed { idx, mode ->
                     SegmentedButton(
                         selected = state.mode == mode,
@@ -185,12 +210,13 @@ fun MainScreen(
                                 AppMode.MIC -> Icons.Default.Mic
                                 AppMode.SYSTEM_MIC -> Icons.Default.HeadsetMic
                                 AppMode.TEXT -> Icons.Default.EditNote
+                                AppMode.CLIPBOARD -> Icons.Default.ContentPaste
                                 AppMode.TRANSFER -> Icons.Default.SwapHoriz
                             }
-                            Icon(icon, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Icon(icon, contentDescription = null, modifier = Modifier.size(14.dp))
                         }
                     ) {
-                        Text(mode.shortLabel, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                        Text(mode.shortLabel, fontSize = 10.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                     }
                 }
             }
@@ -221,12 +247,36 @@ fun MainScreen(
                 AppMode.TEXT -> TextModePane(
                     state = state,
                     onSelectRefineMode = onSelectTextRefineMode,
+                    onSelectSubjectMode = onSelectSubjectMode,
+                    onSelectFormulaFormat = onSelectFormulaFormat,
+                    onApplySubjectTransform = onApplySubjectTransform,
+                    onRestoreDraftRaw = onRestoreDraftRaw,
                     onStartSpeech = onRequestSpeechStart,
                     onStopSpeech = onStopSpeech,
                     onDraftChange = onDraftChange,
                     onAppendSymbol = onAppendSymbol,
                     onSendDraft = onSendDraft,
                     onClearDraft = onClearDraft
+                )
+                AppMode.CLIPBOARD -> ClipboardPane(
+                    state = state,
+                    onSendCurrentClipboard = onSendFromClipboard,
+                    onCopyText = onCopyTransferText,
+                    onCategoryChange = onClipboardCategoryChange,
+                    onSearchChange = onClipboardSearchChange,
+                    onToggleFavorite = onClipboardToggleFavorite,
+                    onTogglePinned = onClipboardTogglePinned,
+                    onDeleteIds = onClipboardDeleteIds,
+                    onResendEntry = onClipboardResendEntry,
+                    onSaveImage = onClipboardSaveImage,
+                    onPauseSync = onClipboardPauseSync,
+                    onResumeSync = onClipboardResumeSync,
+                    onToggleSensitiveFilter = onClipboardToggleSensitive,
+                    onToggleSyncDirections = onClipboardToggleDirections,
+                    onToggleQuickNotification = onClipboardToggleNotif,
+                    onToggleFloatingOverlay = onClipboardToggleOverlay,
+                    onClearHistoryKeepFav = onClipboardClearKeepFav,
+                    onCleanImageCache = onClipboardCleanCache
                 )
                 AppMode.TRANSFER -> TransferModePane(
                     state = state,
@@ -726,6 +776,10 @@ private fun LevelMeter(active: Boolean, level: Float, label: String) {
 private fun TextModePane(
     state: AppUiState,
     onSelectRefineMode: (RefineMode) -> Unit,
+    onSelectSubjectMode: (SubjectMode) -> Unit,
+    onSelectFormulaFormat: (FormulaOutputFormat) -> Unit,
+    onApplySubjectTransform: () -> Unit,
+    onRestoreDraftRaw: () -> Unit,
     onStartSpeech: () -> Unit,
     onStopSpeech: () -> Unit,
     onDraftChange: (String) -> Unit,
@@ -751,6 +805,40 @@ private fun TextModePane(
                 enabled = !state.textSending,
                 onSelect = onSelectRefineMode
             )
+
+            // v0.5.0 学科模式与输出格式快切条（与电脑端共享规则库，记住上次选择）
+            Text("学科模式（听写或点击「本地学科转换」立即生效）", fontSize = 12.sp, color = Color(0xFF4B5563))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                SubjectMode.entries.forEach { subj ->
+                    FilterChip(
+                        selected = state.subjectMode == subj,
+                        onClick = { onSelectSubjectMode(subj) },
+                        label = { Text(subj.shortLabel, fontSize = 12.sp) }
+                    )
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                FormulaOutputFormat.entries.forEach { fmt ->
+                    FilterChip(
+                        selected = state.formulaFormat == fmt,
+                        onClick = { onSelectFormulaFormat(fmt) },
+                        label = { Text(fmt.shortLabel, fontSize = 11.sp) }
+                    )
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = onApplySubjectTransform,
+                    enabled = state.draftText.isNotBlank()
+                ) {
+                    Text("本地学科转换", fontSize = 12.sp)
+                }
+                if (state.lastDraftRaw.isNotEmpty() && state.lastDraftRaw != state.draftText) {
+                    TextButton(onClick = onRestoreDraftRaw) {
+                        Text("恢复原文", fontSize = 12.sp)
+                    }
+                }
+            }
 
             if (!state.speechAvailable && state.speechAvailabilityHint.isNotBlank()) {
                 WarningCard(title = "系统听写服务不可用", body = state.speechAvailabilityHint)

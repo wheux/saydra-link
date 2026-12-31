@@ -1,5 +1,6 @@
 // 局域网三模式互联二进制音频帧编解码、PCM 转换、内存 WAV 封装与幂等缓存（无 Electron 依赖，可直接单测）
 import type { AudioPurpose, PhoneMode, RefineMode, TransferSource, TransferStatus } from '../../shared/lan-types'
+import type { FormulaOutputFormat, SpeechProcessMode, SubjectDictRule, SubjectMode } from '../../shared/speech-engine'
 
 export const PROTOCOL_VERSION = 1
 export const AUDIO_MAGIC = 0x534c // "SL"
@@ -15,6 +16,9 @@ export interface AudioStartMsg {
   sessionId: string
   purpose?: AudioPurpose // 'dictate'（默认，Saydra 听写）或 'system_mic'（电脑通用麦克风，只传声音）
   refine?: RefineMode // 仅 purpose='dictate' 生效：'raw' 原样输出（默认）或 'ai' 大模型润色
+  subject?: SubjectMode
+  format?: FormulaOutputFormat
+  processMode?: SpeechProcessMode
   encoding: 'pcm_s16le'
   sampleRate: number
   channels: number
@@ -26,6 +30,9 @@ export interface AudioEndMsg {
   type: 'audio.end'
   sessionId: string
   refine?: RefineMode // 允许结束时同步当前选择（默认沿用 audio.start 或 'raw'）
+  subject?: SubjectMode
+  format?: FormulaOutputFormat
+  processMode?: SpeechProcessMode
   totalFrames?: number
   totalSamples?: number
   clientStoppedAt?: number
@@ -42,6 +49,9 @@ export interface TextSendMsg {
   msgId: string
   text: string
   refine?: RefineMode // 'raw' 原样输出（默认）或 'ai' 大模型润色，失败降级输出原文
+  subject?: SubjectMode
+  format?: FormulaOutputFormat
+  processMode?: SpeechProcessMode
   createdAt?: number
 }
 
@@ -60,7 +70,14 @@ export interface TransferTextMsg {
   id: string
   text: string
   source?: TransferSource
+  forceResend?: boolean
   createdAt?: number
+}
+
+export interface DictSyncMsg {
+  type: 'dict.sync'
+  rules: SubjectDictRule[]
+  updatedAt?: number
 }
 
 export interface TransferProgressMsg {
@@ -81,6 +98,7 @@ export type ClientControlMsg =
   | PingMsg
   | TransferTextMsg
   | TransferProgressMsg
+  | DictSyncMsg
 
 export interface AudioResultPayload {
   type: 'audio.result'

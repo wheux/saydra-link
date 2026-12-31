@@ -14,7 +14,10 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.app.ActivityCompat
@@ -23,8 +26,11 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import com.saydralink.app.data.AppMode
+import com.saydralink.app.data.ClipboardPrivacy
 import com.saydralink.app.data.TransferRecord
 import com.saydralink.app.network.AppUpdater
+import com.saydralink.app.service.ClipboardQuickTileService
 import com.saydralink.app.ui.AppController
 import com.saydralink.app.ui.MainScreen
 import com.saydralink.app.ui.PortraitCaptureActivity
@@ -146,7 +152,8 @@ class MainActivity : ComponentActivity() {
         handleIncomingShareIntent(intent)
 
         setContent {
-            MaterialTheme {
+            val scheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()
+            MaterialTheme(colorScheme = scheme) {
                 val state by controller.state.collectAsState()
                 MainScreen(
                     state = state,
@@ -200,7 +207,34 @@ class MainActivity : ComponentActivity() {
                     onImportMigration = { pass ->
                         pendingImportPassphrase = pass
                         importMigrationLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
-                    }
+                    },
+                    onSelectSubjectMode = { controller.setSubjectMode(it) },
+                    onSelectFormulaFormat = { controller.setFormulaFormat(it) },
+                    onApplySubjectTransform = { controller.applySubjectTransformToDraft() },
+                    onRestoreDraftRaw = { controller.restoreDraftRaw() },
+                    onClipboardCategoryChange = { controller.setClipboardCategory(it) },
+                    onClipboardSearchChange = { controller.setClipboardSearch(it) },
+                    onClipboardToggleFavorite = { controller.toggleClipboardFavorite(it) },
+                    onClipboardTogglePinned = { controller.toggleClipboardPinned(it) },
+                    onClipboardDeleteIds = { controller.deleteClipboardEntries(it) },
+                    onClipboardResendEntry = { controller.resendClipboardEntryToPc(it) },
+                    onClipboardSaveImage = { controller.saveClipboardImageToGallery(it) },
+                    onClipboardPauseSync = { controller.pauseClipboardSync(it) },
+                    onClipboardResumeSync = { controller.resumeClipboardSync() },
+                    onClipboardToggleSensitive = { controller.setClipboardSensitiveFilter(it) },
+                    onClipboardToggleDirections = { pcToPhone, phoneToPc ->
+                        controller.setClipboardSyncDirections(pcToPhone, phoneToPc)
+                    },
+                    onClipboardToggleNotif = { controller.setClipboardNotificationEnabled(it) },
+                    onClipboardToggleOverlay = { enable ->
+                        val ok = controller.setClipboardOverlayEnabled(enable)
+                        if (enable && !ok && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                            runCatching { startActivity(intent) }
+                        }
+                    },
+                    onClipboardClearKeepFav = { controller.clearClipboardHistoryKeepFavorites() },
+                    onClipboardCleanCache = { controller.cleanClipboardImageCache() }
                 )
             }
         }
@@ -220,6 +254,10 @@ class MainActivity : ComponentActivity() {
     private fun handleIncomingShareIntent(intent: Intent?) {
         if (intent == null) return
         when (intent.action) {
+            ClipboardQuickTileService.ACTION_QUICK_SEND_CLIPBOARD -> {
+                controller.switchMode(AppMode.CLIPBOARD)
+                window.decorView.postDelayed({ readClipboardAndSendToPc() }, 250L)
+            }
             Intent.ACTION_SEND -> {
                 val streamUri = getParcelableUriExtra(intent, Intent.EXTRA_STREAM)
                 if (streamUri != null) {
@@ -264,6 +302,12 @@ class MainActivity : ComponentActivity() {
         val clip = cm?.primaryClip
         if (clip == null || clip.itemCount == 0) {
             controller.setTransferBanner("手机剪贴板为空，请先复制文字或图片后再点发送")
+            return
+        }
+        // 尊重 Android 13+ 系统敏感剪贴板标记（密码管理器/敏感字段）
+        if (controller.state.value.clipboardSensitiveFilter && ClipboardPrivacy.isSystemMarkedSensitive(clip.description)) {
+            controller.setTransferBanner("系统已将该剪贴板内容标记为敏感内容，已自动跳过发送与历史记录")
+            Toast.makeText(this, "已跳过系统敏感剪贴板内容", Toast.LENGTH_SHORT).show()
             return
         }
         val item = clip.getItemAt(0)

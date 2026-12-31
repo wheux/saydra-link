@@ -43,20 +43,28 @@ import {
   type VoiceStats
 } from '../shared/types'
 import {
+  CLIPBOARD_IPC,
   LAN_IPC,
   PHONE_MIC_ID,
+  SPEECH_IPC,
   TRANSFER_IPC,
   type RefineMode,
   type TransferItem,
   type VirtualAudioDeviceInfo,
   type VirtualMicState
 } from '../shared/lan-types'
+import { MODEL_HOTWORD_CAPABILITIES } from '../shared/hotwords'
+import type { FormulaOutputFormat, SubjectDictRule, SubjectMode, VoiceCommandAction } from '../shared/speech-engine'
+import type { SpeechResultSnapshot, SubjectSpeechConfig, UniversalClipboardConfig } from '../shared/v050-types'
 import { verifyTargetFocus } from './focus-guard'
-import { buildImageThumbnailDataUrl, PcClipboardWatcher } from './lan/clipboard-watcher'
+import { buildImageThumbnailDataUrl } from './lan/clipboard-watcher'
 import { LanBridgeServer } from './lan/server'
 import { isImageMimeOrName } from './lan/transfer-store'
 import { encodeWav16kMono, type AudioResultPayload, type TextAckPayload } from './lan/protocol'
 import type { FinishedPhoneAudio } from './lan/phone-source'
+import { createUniversalClipboardController, type UniversalClipboardController } from './universal-clipboard'
+import { runSubjectSpeechPipeline } from './speech-pipeline'
+import { isMeaningfulTranscript } from './asr/vad-filter'
 import { localAsrFailed, preloadLocalAsr, transcribeLocal } from './asr'
 import {
   bailianCompatEndpoint,
@@ -118,7 +126,9 @@ import {
   getShowIdleBar,
   getPasteMissedAlert,
   getLivePreview,
+  getSubjectSpeechConfig,
   getTransferReceiveDir,
+  getUniversalClipboardConfig,
   getVmicMuted,
   getVmicSinkDeviceId,
   getVmicSinkLabel,
@@ -126,6 +136,8 @@ import {
   getSiliconflowKey,
   getAutoUpdate,
   getLastRunVersion,
+  saveSubjectSpeechConfig,
+  saveUniversalClipboardConfig,
   setBailianVocab,
   setClipboardSyncEnabled,
   setLanBindAddress,
@@ -257,7 +269,51 @@ let bailianStream: BailianStream | null = null // real-time DashScope WebSocket 
 let mutedByUs = false
 let lastLearned: Learned = { words: [], heard: [] }
 let lanServer: LanBridgeServer | null = null
-let clipboardWatcher: PcClipboardWatcher | null = null
+let universalClipboard: UniversalClipboardController | null = null
+let lastSpeechSnapshot: SpeechResultSnapshot | null = null
+let lastPastedTextForUndo = ''
+
+function publishSpeechSnapshot(snap: SpeechResultSnapshot | null): void {
+  lastSpeechSnapshot = snap
+  getHub()?.webContents.send(SPEECH_IPC.resultChanged, snap)
+}
+
+function handleVoiceCommandAction(cmd: VoiceCommandAction): string {
+  switch (cmd.type) {
+    case 'newline':
+      void pasteText('\n')
+      return '已执行语音指令：换行'
+    case 'new_paragraph':
+      void pasteText('\n\n')
+      return '已执行语音指令：另起一段'
+    case 'insert_comma':
+      void pasteText('，')
+      return '已执行语音指令：插入逗号'
+    case 'insert_quotes':
+      void pasteText('“”')
+      return '已执行语音指令：插入引号'
+    case 'start_list':
+      void pasteText('\n1. ')
+      return '已执行语音指令：开始列表'
+    case 'switch_subject': {
+      const next = saveSubjectSpeechConfig({ subjectMode: cmd.subject })
+      getHub()?.webContents.send(SPEECH_IPC.configChanged, next)
+      return `已切换学科模式：${cmd.subject}`
+    }
+    case 'switch_raw': {
+      const next = saveSubjectSpeechConfig({ processMode: 'raw' })
+      getHub()?.webContents.send(SPEECH_IPC.configChanged, next)
+      return '已切换为原文输出模式'
+    }
+    case 'undo_last_edit':
+      if (lastPastedTextForUndo) {
+        manualCopyAlert(lastPastedTextForUndo, '已记录可恢复内容', '可按 Ctrl+Z 撤销上次输入，或点击下方按钮复制原文。')
+      }
+      return '已提示撤销上一次输入'
+    case 'delete_last_sentence':
+      return '请使用 Ctrl+Z 安全撤销上一句（为防误删，不盲目注入多次退格）'
+  }
+}
 
 function defaultTransferReceiveDir(): string {
   try {
@@ -581,68 +637,86 @@ function baseRow(job: Job, audioPath: string | null) {
   }
 }
 
-// 口述: 根据本次指定的输出模式（手机端按次选择 raw/ai，本机录音沿用全局开关）决定原样输出或调用原版 Saydra 大模型润色；
-// 润色未配置或任意失败均直接保底输出原文，绝不丢字。
+// 口述: 统一走 v0.5.0 三链路学科语音处理管道（本地学科规则 + 可选大模型整理 / 多模态直出），
+// 任何云端失败均自动保底回退本地规则结果，绝不丢字。
 async function refineDictation(
   job: Job,
-  { raw, engine, heard }: Recognized,
-  requestedRefine?: RefineMode
-): Promise<Output> {
-  const out: Output = { text: raw, prompt: raw, model: '', askResult: null, selectedText: null }
-  const wantAi = requestedRefine !== undefined ? requestedRefine === 'ai' : getCloudRefineEnabled()
-  if (!wantAi) return out
-  const targets = refineTargets(raw.length)
-  if (!targets.length) {
-    out.fallback = 'not_configured'
-    return out
+  { raw, heard }: Recognized,
+  requestedRefine?: RefineMode,
+  source: 'local_mic' | 'phone_mic' = 'local_mic'
+): Promise<{ out: Output; snapshot: SpeechResultSnapshot; command?: VoiceCommandAction }> {
+  const speechCfg = getSubjectSpeechConfig()
+  const overrideProcessMode =
+    requestedRefine === 'raw'
+      ? speechCfg.processMode === 'raw'
+        ? 'raw'
+        : 'local_rules'
+      : requestedRefine === 'ai'
+        ? speechCfg.processMode === 'ai_polish'
+          ? 'ai_polish'
+          : 'hybrid_ai'
+        : !getCloudRefineEnabled() && (speechCfg.processMode === 'hybrid_ai' || speechCfg.processMode === 'ai_polish')
+          ? 'local_rules'
+          : speechCfg.processMode
+
+  const res = await runSubjectSpeechPipeline({
+    source,
+    rawTranscript: raw,
+    pcmSamples: job.pcm,
+    focusContext: job.ctx,
+    config: speechCfg,
+    userHotwords: getDb().terms(),
+    inputBefore: await job.inputBefore,
+    heard,
+    refineNotes: getRefineNotes(),
+    overrideProcessMode
+  })
+  publishSpeechSnapshot(res.snapshot)
+  const finalOut = applyHeardAs(res.snapshot.finalText || raw)
+  const out: Output = {
+    text: finalOut,
+    prompt: raw,
+    model: res.snapshot.aiText ? res.snapshot.pipelineMode : '',
+    askResult: null,
+    selectedText: null,
+    fallback: res.snapshot.aiFallbackReason ?? undefined
   }
-  if (!needsRefine(raw, engine !== 'local')) return out
-  try {
-    const system = buildRefineSystemPrompt(job.ctx, dictionaryText(), await job.inputBefore, heard, getRefineNotes())
-    const res = await chatWithFallback(targets, system, raw, {
-      longText: raw.length > LONG_TEXT_CHARS
-    })
-    for (const e of res.errors) console.warn(`refine via ${e.provider} failed, fell back:`, e.message)
-    out.model = res.target.model
-    out.fallback = failures(res.errors)
-    const text = tidyRefined(res.text, job.ctx?.scene ?? 'other')
-    if (text && text.length >= raw.length * 0.5) out.text = applyHeardAs(text)
-    else out.fallback = out.fallback || 'rejected_short_output'
-  } catch (err) {
-    console.warn('refine failed, pasting raw transcript', err) // 润色失败自动输出原文
-    out.fallback = failures([err])
-  }
-  return out
+  return { out, snapshot: res.snapshot, command: res.command }
 }
 
-// 手机「传文字」模式专用可选 AI 润色：处理口头禅与标点，保留题号/数字/公式/否定词；任何失败均原样输出原文。
+// 手机「传文字」模式统一走 v0.5.0 学科语音处理管道（覆盖学科规则 + 可选 AI 纠错/润色，失败保底回退本地结果）。
 async function refineTextMessage(
   raw: string,
   focusCtx: FocusContext | null,
-  inputBeforeText: string | null
-): Promise<{ text: string; refined: boolean; model: string; fallback: string | null }> {
-  const targets = refineTargets(raw.length)
-  if (!targets.length) {
-    return { text: raw, refined: false, model: '', fallback: '未配置大模型润色服务，已按原文输出' }
-  }
-  try {
-    const system = buildRefineSystemPrompt(focusCtx, dictionaryText(), inputBeforeText, null, getRefineNotes())
-    const res = await chatWithFallback(targets, system, raw, {
-      longText: raw.length > LONG_TEXT_CHARS
-    })
-    const cleaned = tidyRefined(res.text, focusCtx?.scene ?? 'other')
-    if (cleaned && cleaned.length >= raw.length * 0.5) {
-      return { text: applyHeardAs(cleaned), refined: true, model: res.target.model, fallback: null }
-    }
-    return { text: raw, refined: false, model: res.target.model, fallback: '润色输出异常偏短，已保底输出原文' }
-  } catch (err) {
-    console.warn('text mode refine failed, using original text', err)
-    return {
-      text: raw,
-      refined: false,
-      model: '',
-      fallback: `润色失败（${err instanceof ApiError ? err.message : '网络或服务异常'}），已输出原文`
-    }
+  inputBeforeText: string | null,
+  wantAi: boolean
+): Promise<{ text: string; refined: boolean; model: string; fallback: string | null; snapshot: SpeechResultSnapshot }> {
+  const speechCfg = getSubjectSpeechConfig()
+  const overrideProcessMode = wantAi
+    ? speechCfg.processMode === 'ai_polish'
+      ? 'ai_polish'
+      : 'hybrid_ai'
+    : speechCfg.processMode === 'raw'
+      ? 'raw'
+      : 'local_rules'
+  const res = await runSubjectSpeechPipeline({
+    source: 'phone_text',
+    rawTranscript: raw,
+    focusContext: focusCtx,
+    config: speechCfg,
+    userHotwords: getDb().terms(),
+    inputBefore: inputBeforeText,
+    refineNotes: getRefineNotes(),
+    overrideProcessMode
+  })
+  publishSpeechSnapshot(res.snapshot)
+  const finalText = applyHeardAs(res.snapshot.finalText || raw)
+  return {
+    text: finalText,
+    refined: Boolean(res.snapshot.aiText) && !res.snapshot.aiFallbackReason,
+    model: res.snapshot.aiText ? 'hybrid-ai' : 'local-rules',
+    fallback: res.snapshot.aiFallbackReason ?? null,
+    snapshot: res.snapshot
   }
 }
 
@@ -763,7 +837,8 @@ async function processRecording(job: Job): Promise<string | null> {
     if (job.mode === 'ask' && !(await job.selection)) job.mode = 'dictate'
     // REA_SELFTEST_CANCEL=refining: Esc while the text is being refined
     if (SELFTEST_WAV && process.env.REA_SELFTEST_CANCEL === 'refining' && !job.fromHub && !selftestCancelled) selftestCancel()
-    if (!raw) {
+    // 保护单字母、单数字或单数学符号不被误过滤为无有效语音
+    if (!raw || !isMeaningfulTranscript(raw, job.voice.peakRms)) {
       perf.result = 'no-speech'
       if (job.fromHub) return '没有检测到语音'
       setView({ kind: 'idle' })
@@ -782,12 +857,23 @@ async function processRecording(job: Job): Promise<string | null> {
     // Office ranges) don't stall Ctrl+V; reused only if the clipboard sequence is unchanged.
     const preparedPaste = !job.fromHub && !SELFTEST_WAV ? preparePaste() : null
     t = performance.now()
-    const out =
-      job.mode === 'translate'
-        ? await translate(job, rec)
-        : job.mode === 'ask'
-          ? await askAnything(job, rec)
-          : await refineDictation(job, rec)
+    let pendingConfirm = false
+    let out: Output
+    if (job.mode === 'translate') {
+      out = await translate(job, rec)
+    } else if (job.mode === 'ask') {
+      out = await askAnything(job, rec)
+    } else {
+      const dictRes = await refineDictation(job, rec, undefined, 'local_mic')
+      if (dictRes.command) {
+        const msg = handleVoiceCommandAction(dictRes.command)
+        setView({ kind: 'idle' })
+        showAlert({ id: 'voice-cmd', title: msg, autoHideMs: 2500 })
+        return null
+      }
+      out = dictRes.out
+      pendingConfirm = dictRes.snapshot.pendingConfirm
+    }
     const refineMs = performance.now() - t
     Object.assign(perf, { refine: refineMs, model: out.model, fallback: out.fallback })
     if (job.cancelled) return null
@@ -797,7 +883,11 @@ async function processRecording(job: Job): Promise<string | null> {
       if (out.askResult === 'answer') {
         showAnswerCard({ prompt: out.prompt, selectedText: out.selectedText, answer: out.text })
         setView({ kind: 'done' })
+      } else if (pendingConfirm && !SELFTEST_WAV) {
+        setView({ kind: 'idle' })
+        manualCopyAlert(out.text, '已开启「确认后输入」', '可在主页查看原文/本地/AI 对比并确认粘贴，或点击下方直接复制。')
       } else if (!SELFTEST_WAV) {
+        lastPastedTextForUndo = out.text
         t = performance.now()
         const seq = recordingSeq
         const checkMissed = getPasteMissedAlert()
@@ -1596,7 +1686,7 @@ function wireIpc(): void {
   ipcMain.handle(TRANSFER_IPC.setClipboardSync, (_e, enabled: boolean) => {
     const next = Boolean(enabled)
     setClipboardSyncEnabled(next)
-    clipboardWatcher?.setEnabled(next)
+    universalClipboard?.saveConfig({ syncPcToPhone: next })
     const st = lanServer?.setClipboardSyncEnabled(next) ?? null
     notifyHub('transfer')
     return st
@@ -1645,8 +1735,163 @@ function wireIpc(): void {
   ipcMain.handle(TRANSFER_IPC.clearItems, () => lanServer?.clearTransferHistory())
   ipcMain.handle(TRANSFER_IPC.copyItemText, (_e, text: string) => {
     const t = String(text ?? '')
-    clipboardWatcher?.suppressText(t)
+    universalClipboard?.suppressText(t)
     clipboard.writeText(t)
+  })
+  // v0.5.0 万能剪贴板 IPC
+  ipcMain.handle(CLIPBOARD_IPC.list, (_e, q) => universalClipboard?.list(q) ?? [])
+  ipcMain.handle(CLIPBOARD_IPC.stats, () => universalClipboard?.stats() ?? null)
+  ipcMain.handle(CLIPBOARD_IPC.copyOnly, (_e, id: string) => universalClipboard?.copyOnly(id) ?? false)
+  ipcMain.handle(CLIPBOARD_IPC.copyAndPaste, (_e, id: string) => universalClipboard?.copyAndPaste(id) ?? false)
+  ipcMain.handle(CLIPBOARD_IPC.sendToPhone, (_e, id: string) =>
+    universalClipboard?.sendItemToPhone(id) ?? { ok: false, message: '剪贴板模块未就绪' }
+  )
+  ipcMain.handle(CLIPBOARD_IPC.sendCurrentToPhone, () =>
+    universalClipboard?.sendCurrentClipboardToPhone() ?? { ok: false, message: '剪贴板模块未就绪' }
+  )
+  ipcMain.handle(CLIPBOARD_IPC.toggleFavorite, (_e, id: string) => universalClipboard?.toggleFavorite(id) ?? null)
+  ipcMain.handle(CLIPBOARD_IPC.togglePinned, (_e, id: string) => universalClipboard?.togglePinned(id) ?? null)
+  ipcMain.handle(CLIPBOARD_IPC.deleteIds, (_e, ids: string[]) => universalClipboard?.deleteIds(ids) ?? 0)
+  ipcMain.handle(CLIPBOARD_IPC.clearHistory, (_e, keepFavorites?: boolean) =>
+    universalClipboard?.clearHistory(keepFavorites ?? true) ?? 0
+  )
+  ipcMain.handle(CLIPBOARD_IPC.cleanCache, (_e, includeNonFavImages?: boolean) =>
+    universalClipboard?.cleanCache(Boolean(includeNonFavImages)) ?? { removedFiles: 0, freedBytes: 0 }
+  )
+  ipcMain.handle(CLIPBOARD_IPC.saveImageAs, (_e, id: string) =>
+    universalClipboard?.saveImageAs(id) ?? { ok: false, message: '剪贴板模块未就绪' }
+  )
+  ipcMain.handle(CLIPBOARD_IPC.readImage, (_e, id: string) => universalClipboard?.readImageDataUrl(id) ?? null)
+  ipcMain.handle(CLIPBOARD_IPC.getConfig, () => universalClipboard?.getConfig() ?? getUniversalClipboardConfig())
+  ipcMain.handle(CLIPBOARD_IPC.saveConfig, (_e, patch: Partial<UniversalClipboardConfig>) => {
+    const next = universalClipboard ? universalClipboard.saveConfig(patch) : saveUniversalClipboardConfig(patch)
+    notifyHub('clipboard')
+    return next
+  })
+  ipcMain.handle(CLIPBOARD_IPC.pauseSync, (_e, durationMs: number | 'forever') => {
+    const next = universalClipboard ? universalClipboard.pauseFor(durationMs) : getUniversalClipboardConfig()
+    notifyHub('clipboard')
+    return next
+  })
+  ipcMain.handle(CLIPBOARD_IPC.resumeSync, () => {
+    const next = universalClipboard ? universalClipboard.resume() : getUniversalClipboardConfig()
+    notifyHub('clipboard')
+    return next
+  })
+  ipcMain.on(CLIPBOARD_IPC.closePanel, () => {
+    getHub()?.hide()
+  })
+  // v0.5.0 学科语音输入与词典增强 IPC
+  ipcMain.handle(SPEECH_IPC.getConfig, () => getSubjectSpeechConfig())
+  ipcMain.handle(SPEECH_IPC.saveConfig, (_e, patch: Partial<SubjectSpeechConfig>) => {
+    const next = saveSubjectSpeechConfig(patch)
+    getHub()?.webContents.send(SPEECH_IPC.configChanged, next)
+    notifyHub('settings')
+    return next
+  })
+  ipcMain.handle(SPEECH_IPC.getLastResult, () => lastSpeechSnapshot)
+  ipcMain.handle(
+    SPEECH_IPC.retransform,
+    async (_e, params: { rawText: string; subject?: SubjectMode; format?: FormulaOutputFormat; useAi?: boolean }) => {
+      const cfg = getSubjectSpeechConfig()
+      const res = await runSubjectSpeechPipeline({
+        source: lastSpeechSnapshot?.source ?? 'local_mic',
+        rawTranscript: params.rawText,
+        focusContext: ctx,
+        config: cfg,
+        userHotwords: getDb().terms(),
+        refineNotes: getRefineNotes(),
+        overrideSubject: params.subject ?? cfg.subjectMode,
+        overrideFormat: params.format ?? cfg.formulaFormat,
+        overrideProcessMode: params.useAi ? 'hybrid_ai' : 'local_rules'
+      })
+      publishSpeechSnapshot(res.snapshot)
+      return res.snapshot
+    }
+  )
+  ipcMain.handle(SPEECH_IPC.confirmPaste, async (_e, text: string) => {
+    const clean = String(text ?? '')
+    if (!clean) return { ok: false, message: '没有可粘贴的文字' }
+    getHub()?.hide()
+    await new Promise((r) => setTimeout(r, 120))
+    lastPastedTextForUndo = clean
+    await pasteText(clean)
+    if (lastSpeechSnapshot) publishSpeechSnapshot({ ...lastSpeechSnapshot, finalText: clean, pendingConfirm: false })
+    return { ok: true, message: '已粘贴到目标输入框' }
+  })
+  ipcMain.handle(SPEECH_IPC.rememberCorrection, (_e, rule: Omit<SubjectDictRule, 'id'>) => {
+    const cfg = getSubjectSpeechConfig()
+    const nextRule: SubjectDictRule = {
+      ...rule,
+      id: `user-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    }
+    const filtered = cfg.subjectDictRules.filter(
+      (r) => !(r.from.toLowerCase() === nextRule.from.toLowerCase() && r.subjects.join(',') === nextRule.subjects.join(','))
+    )
+    const next = saveSubjectSpeechConfig({ subjectDictRules: [nextRule, ...filtered] })
+    getHub()?.webContents.send(SPEECH_IPC.configChanged, next)
+    notifyHub('dictionary')
+    return next
+  })
+  ipcMain.handle(SPEECH_IPC.syncDictToPhone, () => {
+    if (!lanServer?.isPhoneConnected) return { ok: false, message: '手机尚未连接，请先连接后再同步词典' }
+    const rules = getSubjectSpeechConfig().subjectDictRules
+    const ok = lanServer.pushDictRulesToPhone(rules)
+    return ok ? { ok: true, message: `已同步 ${rules.length} 条学科纠错规则到手机` } : { ok: false, message: '同步发送失败' }
+  })
+  ipcMain.handle(SPEECH_IPC.listHotwordCapabilities, () => MODEL_HOTWORD_CAPABILITIES)
+  ipcMain.handle(SPEECH_IPC.exportDictJson, async () => {
+    const win = getHub()
+    const opts = {
+      title: '导出个人学科词典（JSON）',
+      defaultPath: 'saydra-subject-dictionary.json',
+      filters: [{ name: 'JSON 文件', extensions: ['json'] }]
+    }
+    const res = win ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts)
+    if (res.canceled || !res.filePath) return { ok: true, message: '' }
+    const payload = {
+      version: '0.5.0',
+      exportedAt: new Date().toISOString(),
+      rules: getSubjectSpeechConfig().subjectDictRules
+    }
+    await writeFile(res.filePath, JSON.stringify(payload, null, 2), 'utf8')
+    return { ok: true, message: `已导出 ${payload.rules.length} 条规则` }
+  })
+  ipcMain.handle(SPEECH_IPC.importDictJson, async () => {
+    const win = getHub()
+    const opts = {
+      title: '导入个人学科词典（JSON）',
+      properties: ['openFile' as const],
+      filters: [{ name: 'JSON 文件', extensions: ['json'] }]
+    }
+    const res = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts)
+    if (res.canceled || !res.filePaths[0]) return { ok: true, message: '' }
+    try {
+      const rawJson = JSON.parse(await readFile(res.filePaths[0], 'utf8'))
+      const list = Array.isArray(rawJson) ? rawJson : Array.isArray(rawJson?.rules) ? rawJson.rules : []
+      const valid: SubjectDictRule[] = list
+        .filter((x: any) => x && typeof x.from === 'string' && typeof x.to === 'string' && x.from.trim())
+        .map((x: any, idx: number) => ({
+          id: typeof x.id === 'string' && x.id ? x.id : `imp-${Date.now()}-${idx}`,
+          from: String(x.from).trim(),
+          to: String(x.to).trim(),
+          subjects: Array.isArray(x.subjects) && x.subjects.length ? x.subjects : ['all'],
+          caseSensitive: Boolean(x.caseSensitive),
+          enabled: x.enabled !== false,
+          priority: Number.isFinite(x.priority) ? Number(x.priority) : 10
+        }))
+      if (!valid.length) return { ok: false, message: 'JSON 中没有找到有效的词典规则' }
+      const cfg = getSubjectSpeechConfig()
+      const mergedMap = new Map<string, SubjectDictRule>()
+      for (const r of cfg.subjectDictRules) mergedMap.set(`${r.from.toLowerCase()}|${r.subjects.join(',')}`, r)
+      for (const r of valid) mergedMap.set(`${r.from.toLowerCase()}|${r.subjects.join(',')}`, r)
+      const next = saveSubjectSpeechConfig({ subjectDictRules: [...mergedMap.values()] })
+      getHub()?.webContents.send(SPEECH_IPC.configChanged, next)
+      notifyHub('dictionary')
+      return { ok: true, message: `已导入并合并 ${valid.length} 条规则` }
+    } catch (err) {
+      return { ok: false, message: `导入失败：${err instanceof Error ? err.message : '文件格式无效'}` }
+    }
   })
   ipcMain.handle(TRANSFER_IPC.openFile, async (_e, id: string) => {
     const item = lanServer?.getTransferItem(id)
@@ -2027,6 +2272,7 @@ function refreshTray(): void {
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: '打开 Saydra Link 主页', click: () => openHub('home') },
+      { label: '万能剪贴板', click: () => openHub('clipboard') },
       { label: '显示历史记录', click: () => openHub('history') },
       { label: '将词汇添加到词典', click: () => openHub('dictionary') },
       { type: 'separator' },
@@ -2399,15 +2645,29 @@ function startLanBridge(): void {
 
           const preparedPaste = preparePaste()
           const tRef = performance.now()
-          const out = await refineDictation(job, rec, finished.refine)
+          const dictRes = await refineDictation(job, rec, finished.refine, 'phone_mic')
+          const out = dictRes.out
           const refineMs = performance.now() - tRef
           const wasRefined = finished.refine === 'ai' && Boolean(out.model) && !out.fallback
           const refineFallback =
             finished.refine === 'ai' && !wasRefined
-              ? out.fallback === 'not_configured'
-                ? '电脑未配置大模型润色服务，已按原文输出'
-                : 'AI 润色失败，已按原文输出'
+              ? out.fallback || 'AI 整理未启用或失败，已输出本地转换结果'
               : null
+
+          if (dictRes.command) {
+            const cmdMsg = handleVoiceCommandAction(dictRes.command)
+            setView({ kind: 'idle' })
+            showAlert({ id: 'voice-cmd', title: cmdMsg, autoHideMs: 2500 })
+            return {
+              type: 'audio.result',
+              sessionId: sid,
+              purpose: 'dictate',
+              status: 'pasted',
+              text: cmdMsg,
+              refined: false,
+              timings: { firstCaptionMs, stopToFinalMs: Date.now() - stopAt }
+            }
+          }
 
           // 粘贴前严格校验焦点：焦点切换或目标不可编辑时绝不执行 Ctrl+V，改为展示全文与手动复制
           const currentFocus = await focusInfo(PASTE_CHECK_CHARS)
@@ -2415,7 +2675,11 @@ function startLanBridge(): void {
           const stopToFinalMs = Date.now() - stopAt
 
           let status: 'pasted' | 'manual_copy' = 'pasted'
-          if (!guard.allowed) {
+          if (dictRes.snapshot.pendingConfirm) {
+            status = 'manual_copy'
+            setView({ kind: 'idle' })
+            manualCopyAlert(out.text, '已开启「确认后输入」', '请在电脑端主页对比预览并确认粘贴，或点击下方直接复制。')
+          } else if (!guard.allowed) {
             status = 'manual_copy'
             setView({ kind: 'idle' })
             const title =
@@ -2547,16 +2811,18 @@ function startLanBridge(): void {
           const focusCtx = await getFocusContext().catch(() => null)
           const wantAi = msg.refine === 'ai'
           const tRef = performance.now()
-          const refinedRes = wantAi
-            ? await refineTextMessage(msg.text, focusCtx, currentFocus?.before ?? null)
-            : { text: msg.text, refined: false, model: '', fallback: null }
-          const refineMs = wantAi ? Math.round(performance.now() - tRef) : 0
+          const refinedRes = await refineTextMessage(msg.text, focusCtx, currentFocus?.before ?? null, wantAi)
+          const refineMs = Math.round(performance.now() - tRef)
           const finalText = refinedRes.text
 
           const guard = verifyTargetFocus('text', null, currentFocus)
 
           let status: 'pasted' | 'manual_copy' = 'pasted'
-          if (!guard.allowed) {
+          if (refinedRes.snapshot.pendingConfirm) {
+            status = 'manual_copy'
+            setView({ kind: 'idle' })
+            manualCopyAlert(finalText, '收到手机文字 · 等待确认输入', '可在主页对比原文/本地/AI 结果并确认粘贴，或直接复制。')
+          } else if (!guard.allowed) {
             status = 'manual_copy'
             setView({ kind: 'idle' })
             manualCopyAlert(finalText, '收到手机文字 · 请手动复制', guard.detail)
@@ -2645,30 +2911,49 @@ function startLanBridge(): void {
         if (state.activeCount === 0) notifyUpdaterActivityIdle()
       },
       onTransferReceived: (item) => {
-        // 收到手机发来的文字时记录防回环哈希；不强行抢占系统剪贴板，留给用户一键复制
+        // 收到手机发来的文字或图片时记录入万能剪贴板库，并登记防回环哈希
+        const peerName = lanServer?.getStatus().connectedDevice?.name || 'Android 手机'
         if (item.kind === 'text' && item.text) {
-          clipboardWatcher?.suppressText(item.text)
+          universalClipboard?.onPhoneReceivedText(item.text, peerName)
+        } else if (item.kind === 'image' && item.localPath) {
+          universalClipboard?.onPhoneReceivedImage(item.localPath, peerName)
         }
         notifyHub('transfer')
+      },
+      onPhoneConnectedChanged: (connected) => {
+        universalClipboard?.onConnectionChanged(connected)
+      },
+      onDictSyncReceived: (incomingRules) => {
+        const valid: SubjectDictRule[] = (Array.isArray(incomingRules) ? incomingRules : [])
+          .filter((x: any) => x && typeof x.from === 'string' && typeof x.to === 'string' && x.from.trim())
+          .map((x: any, idx: number) => ({
+            id: typeof x.id === 'string' && x.id ? x.id : `sync-${Date.now()}-${idx}`,
+            from: String(x.from).trim(),
+            to: String(x.to).trim(),
+            subjects: Array.isArray(x.subjects) && x.subjects.length ? x.subjects : ['all'],
+            caseSensitive: Boolean(x.caseSensitive),
+            enabled: x.enabled !== false,
+            priority: Number.isFinite(x.priority) ? Number(x.priority) : 10
+          }))
+        if (!valid.length) return
+        const cfg = getSubjectSpeechConfig()
+        const merged = new Map<string, SubjectDictRule>()
+        for (const r of cfg.subjectDictRules) merged.set(`${r.from.toLowerCase()}|${r.subjects.join(',')}`, r)
+        for (const r of valid) merged.set(`${r.from.toLowerCase()}|${r.subjects.join(',')}`, r)
+        const next = saveSubjectSpeechConfig({ subjectDictRules: [...merged.values()] })
+        getHub()?.webContents.send(SPEECH_IPC.configChanged, next)
+        notifyHub('dictionary')
       }
     }
   })
 
-  clipboardWatcher = new PcClipboardWatcher({
-    canSync: () => Boolean(lanServer?.isRunning && lanServer?.isPhoneConnected),
-    isSuppressed: () => isClipboardBusy(),
-    onTextCopied: (text) => {
-      try {
-        lanServer?.sendTransferTextToPhone(text, 'clipboard')
-      } catch {}
-    },
-    onImageCopied: (pngBuffer, previewDataUrl) => {
-      try {
-        lanServer?.sendTransferClipboardImageToPhone(pngBuffer, previewDataUrl)
-      } catch {}
-    }
+  universalClipboard = createUniversalClipboardController({
+    dataDir: app.getPath('userData'),
+    getLanServer: () => lanServer,
+    onNotify: (msg) => showAlert({ id: 'clip-toast', title: msg, autoHideMs: 2500 }),
+    onChanged: () => notifyHub('clipboard')
   })
-  clipboardWatcher.setEnabled(getClipboardSyncEnabled())
+  universalClipboard.start()
 
   // 默认关闭局域网接收器；仅当用户主动开启（lanEnabled=true）时才在选定的单个本地接口上启动监听。
   if (getLanEnabled()) {
@@ -2685,12 +2970,12 @@ function startLanBridge(): void {
 
 let quitCleanupDone = false
 app.on('before-quit', (e) => {
-  if (quitCleanupDone || (!mutedByUs && !isClipboardBusy() && !lanServer)) return
+  if (quitCleanupDone || (!mutedByUs && !isClipboardBusy() && !lanServer && !universalClipboard)) return
   e.preventDefault() // give speakers, LAN server and clipboard back before leaving
   quitCleanupDone = true
   const tasks: Promise<unknown>[] = []
-  clipboardWatcher?.stop()
-  clipboardWatcher = null
+  universalClipboard?.stop()
+  universalClipboard = null
   if (lanServer) {
     const srv = lanServer
     lanServer = null

@@ -8,6 +8,7 @@ import { IS_MAC } from '../../shared/keys'
 import { Dictionary } from './pages/Dictionary'
 import { History } from './pages/History'
 import { Home } from './pages/Home'
+import { Clipboard } from './pages/Clipboard'
 import { Transfer } from './pages/Transfer'
 import { PermissionsModal } from './Permissions'
 import { hasUpdate, SettingsModal, type SettingsPage } from './settings/SettingsModal'
@@ -18,7 +19,8 @@ import './hub.css'
 
 const NAV: { key: HubPage; label: string; icon: IconName }[] = [
   { key: 'home', label: '首页', icon: 'home' },
-  { key: 'transfer', label: '剪贴板与互传', icon: 'swap' },
+  { key: 'clipboard', label: '万能剪贴板', icon: 'clipboard' },
+  { key: 'transfer', label: '文件互传', icon: 'swap' },
   { key: 'history', label: '历史记录', icon: 'history' },
   { key: 'dictionary', label: '词典', icon: 'book' }
 ]
@@ -42,7 +44,14 @@ function App() {
   const [welcome, setWelcome] = useState(false)
   const [permissions, setPermissions] = useState(false)
   // Bumped when main reports a change, so pages refetch.
-  const [versions, setVersions] = useState<Record<HubChange, number>>({ history: 0, dictionary: 0, settings: 0, transfer: 0 })
+  const [versions, setVersions] = useState<Record<HubChange, number>>({
+    history: 0,
+    dictionary: 0,
+    settings: 0,
+    transfer: 0,
+    clipboard: 0,
+    speech: 0
+  })
 
   const [update, setUpdate] = useState<UpdateState>({ kind: 'idle' })
   useEffect(() => {
@@ -133,6 +142,7 @@ function App() {
       </aside>
       <main class="content">
         {page === 'home' && <Home version={versions.history + versions.settings} />}
+        {page === 'clipboard' && <Clipboard version={versions.clipboard + versions.settings} />}
         {page === 'transfer' && <Transfer version={versions.transfer + versions.settings} onOpenSettings={() => setSettings('settings')} />}
         {page === 'history' && <History version={versions.history + versions.settings} />}
         {page === 'dictionary' && <Dictionary version={versions.dictionary} />}

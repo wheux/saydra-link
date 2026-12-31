@@ -1,30 +1,31 @@
-# Saydra Link
+# Saydra Link (`v0.5.0`)
 
 **Saydra Link** 是基于开源语音输入法 [PPory/saydra](https://github.com/PPory/saydra)（MIT License，基准版本 `v0.2.20` / commit `8f40677c22`）制作的独立改版，并配套原生 Android 客户端（Kotlin + Jetpack Compose）。
 
-核心目标：让你戴着蓝牙耳机高质量听 Windows 电脑声音（A2DP，不切入蓝牙免提 HFP 模式），同时用 Android 手机通过同一局域网实现**实时语音听写**、**电脑通用系统麦克风**与**手机传文字**。
+核心目标：让你戴着蓝牙耳机高质量听 Windows 电脑声音（A2DP，不切入蓝牙免提 HFP 模式），同时通过同一局域网在 Windows 与 Android 间实现**学科语音输入、智能口语整理、电脑通用系统麦克风、万能剪贴板与文件双向互传**。
 
 ---
 
-## 核心特性
+## v0.5.0 核心特性
 
-1. **三模式语音互联 + 剪贴板与文件双向互传，共用一次配对**
-   - **模式一 · 手机麦克风（Saydra 听写）**：手机实体麦克风采集 `16 kHz / 16-bit LE / Mono` PCM 经局域网实时传给 Windows Saydra Link，本机 SenseVoice 实时出字幕、停止后自动写入锁定输入框（绝不模拟 `Enter`；焦点变化或无法确认原输入框时转手动复制）。
-   - **模式二 · 电脑通用麦克风（Windows 系统麦克风）**：通过独立低延迟环形抖动缓冲将手机声音输出到指定的虚拟音频线播放端（如官方数字签名版 VB-CABLE 的 `CABLE Input`），供游戏、Discord、会议软件和录音机选用 `CABLE Output`；绝不触发 Saydra 识别、润色或粘贴，支持 Android 前台服务锁屏收音与通知栏一键停止。
-   - **模式三 · 传文字**：手机端语音听写/键盘编辑多行文本（完整保留中文、英文、数字、`X²`/`S²`、负号与换行），仅发送纯文本，不发送音频，断线保留草稿且幂等防重贴。
-   - **剪贴板与互传（无安卓输入法）**：复用已配对局域网加密连接，支持电脑复制文字与截图自动推送手机（手机一键复制去微信粘贴、图片预览/保存相册/分享到微信）、手机「从剪贴板发送」与系统相册/文件管理器「分享 → Saydra Link」直传电脑，以及图片/PDF/ZIP 双向流式文件传输（实时进度、失败重试、同名文件自动编号不覆盖）。
-2. **独立应用内更新与加密数据迁移**
-   - Windows 安装版与 Android 端均直接从 Saydra Link 独立 HTTPS 发布源（`wheux/saydra-link` GitHub Releases）检查、校验并下载新版本；Windows「重启更新」保持原 D 盘安装目录，Android 下载后交由系统确认安装；升级保留配对、草稿、历史、词典与模型设置；录音或传文件期间自动延后安装。
-   - Android 端内置 PBKDF2-HMAC-SHA256 + AES-256-GCM 加密迁移包，换正式签名或换机重装后导入即可免重新扫码恢复。
-3. **保留原版大模型配置与可选 AI 润色**
-   - 完整保留原版 Saydra「设置 → 模型服务」的全部大模型配置（Groq、阿里云百炼、硅基流动、DeepSeek、通义千问、Kimi、自定义 OpenAI 兼容服务等）。
-   - 「手机麦克风」与「传文字」均支持按需切换 **「原样输出（默认）」** 或 **「AI 润色」**；润色专注清理口头禅与补全标点，严格保留题号、数字、数学公式与否定词；未配置模型或润色失败时自动降级输出原文。
-3. **局域网安全与稳定连接**
-   - **TLS 1.3（HTTPS + WSS）+ 服务端证书 SHA-256 指纹钉扎**，120 秒短时一次性配对码（5 次输错作废），256-bit 设备 Token（服务端仅存哈希，随时可撤销并立即踢下线）。
-   - 局域网接收器**默认关闭**，开启后仅在用户选定的单一本地 IPv4 网卡上监听（严禁 `0.0.0.0` 通配）。
-   - 记住电脑与自动重连：三态解耦、回前台与 Wi-Fi 恢复自动重连（不自动开麦）、支持局域网 UDP 同身份发现（应对 DHCP 换 IP）与手动更新地址复用原授权、内置脱敏诊断日志。
-4. **完全隔离原装 Saydra**
-   - 独立应用标识 `local.saydra.link`、独立数据库 `saydra-link.db`、支持 D 盘安装与免安装便携模式（同目录 `portable.flag`），不覆盖现有 Saydra `0.2.20` 任何数据。
+1. **万能剪贴板（Windows ⇄ Android）**
+   - **双向同步与独立开关**：支持文字、图片/截图、链接双向互传，完整保留原有换行、空格、特殊符号与数学符号；支持「电脑 → 手机」「手机 → 电脑」两个方向独立开关及「自动 / 手动」模式；支持手动重发相同内容；防循环回推；**断线重连后绝不补发断线期间复制的内容**；不干扰语音自动粘贴。
+   - **独立剪贴板管理页（SQLite + 独立图片缓存）**：双端均基于本地 SQLite 历史库与独立图片文件缓存（绝不向 `SharedPreferences` 写大图片或全历史），支持关键词搜索、全部/文字/图片/链接/收藏 5 分类、收藏、置顶、单删与多选批量删除、一键复制、一键发另一设备、缩略图与大图预览、保存到本地、显示来源设备/时间/大小、智能去重、自定义容量与保存期限、清空历史严格保留收藏、缓存占用统计与清理。
+   - **Windows 快捷操作**：全局快捷键呼出面板（默认 `Ctrl+Alt+V`，严格避开 `Win+V` 冲突）与快发当前剪贴板（默认 `Ctrl+Alt+C`），支持 `↑`/`↓`/`Enter` 键盘选择粘贴、`Esc` 关闭、鼠标右键操作菜单。
+   - **Android 系统合规快捷入口**：诚实遵守 Android 10+ 后台剪贴板读取限制，不伪装静默后台读取、不要求 Root、不滥用无障碍权限；提供**快捷设置磁贴（Quick Settings Tile）**、**可选通知栏快捷发送与一键复制电脑最新入口**、**系统分享菜单**以及**默认关闭的轻悬浮窗**，以最少操作引导进入前台完成发送。
+   - **隐私与安全**：支持暂停同步（5 分钟 / 30 分钟 / 1 小时 / 手动恢复前）；本地启发式识别验证码、密码、银行卡号（Luhn 校验）、API Key、私钥并尊重系统敏感剪贴板标记（Windows 敏感格式与 Android 13+ `EXTRA_IS_SENSITIVE`）；支持应用黑名单（默认含常见密码管理器）；不上传第三方服务器、不在日志中记录完整剪贴板内容（同时明确提示敏感信息识别无法保证 100% 准确）。
+2. **学科语音输入模式与智能口语整理（面向高中学习与 AI 提问）**
+   - **6 学科 × 3 输出格式**：支持日常、数学、物理、化学、生物、智能识别 6 种模式与普通 Unicode、LaTeX、Markdown 数学公式 3 种输出格式；双端共享规则库 `shared-rules/subject-rules.json`，支持记住上次模式、设置默认模式与录音前快切。
+   - **学科覆盖**：数学（幂、负/分数指数、根号/三次根号、分数、百分数、绝对值、不等式、对数、几何、集合、希腊字母、上下标、导数等）、物理（牛顿定律、动能、力学/电学/磁学/热学/光学单位、科学计数法、Δt/v₀ 等）、化学（元素/常见化学式、离子电荷、气体沉淀符号、可逆号、mol/L、有机基团，强语境保护不机械替换中文讨论句，绝不擅自配平或补全方程式）、生物（DNA/RNA/mRNA/tRNA/rRNA/ATP/ADP/NADPH、基因型 AaBb、杂交/自交/测交、F₁/F₂、染色体倍体、分离比）。
+   - **三链路识别与整理架构（参考 Speakmore 架构与防幻觉策略）**：
+     - **模式 A（完全本地）**：本地 ASR → 本地学科规则 → 最终输出（纯离线，无需 API Key）；
+     - **模式 B（混合识别，默认推荐）**：本地 ASR → 本地学科规则 → 大模型智能纠错/润色，无网络/未配 API/超时自动无缝回退本地结果；
+     - **模式 C（多模态直出，可选）**：用户主动开启并确认知情音频发送至所选服务商后，由多模态模型一次完成识别与整理，失败自动回退本地。
+   - **Typeless 风格智能体验**：智能口语清理、语义去重（保护公式重复数字和变量）、主动口误修正（区分为主动改口 vs 正常否定/推理，不改学科观点）、智能断句与编号列表排版、7 档个人表达风格、按前台应用自动切换规则（ChatGPT/Codex/Antigravity/微信QQ/Word/Obsidian/数学软件+自定义，仅读必要进程名与标题，不截屏不读屏幕内容）、选中文字后语音编辑、中英专有名词纠错、可选防误触语音快捷指令、原文/本地/AI/最终四重对比预览与确认后输入模式。
+   - **多层热词与个人学科词典**：第一层 ASR 热词（按真实能力表启用，不支持模型明确标示限制不伪造）+ 第二层大模型按学科动态选词控 Token + 第三层本地确定性学科词典（支持适用学科/大小写/优先级/冲突检测/记住此次纠正/JSON 导入导出/双端同步/重置默认）。
+   - **适用范围严格隔离**：覆盖 Windows 本机听写、手机作为 Saydra 麦克风、手机传文字；**电脑通用系统麦克风继续保持纯音频传输，绝不经过语音识别、文字转换或 AI 处理**。
+3. **12 项底层稳定性与安全修复**
+   - Android 正式构建默认禁止静默回退 Debug 签名（兼容旧版原地覆盖须显式传 `-PallowDebugReleaseSigning=true`）；Android 更新缺少合法 64 位 SHA-256 拒绝下载安装；双向大文件断点续传（带原文件指纹匹配校验，防损坏与篡改）+ 独立文件大小与 SHA-256 完整性校验；排他原子命名防并发同名覆盖；进度更新节流且不频繁全量写盘；休眠唤醒与 Wi-Fi 切换自动刷新基线与重连；Android 锁屏通用麦带安全超时的 `PARTIAL_WAKE_LOCK` 与异常释放加固。
 
 ---
 
@@ -32,40 +33,48 @@
 
 ```text
 saydra-link/
-├── desktop/        # Windows 端（Electron + TypeScript + Preact + sherpa-onnx SenseVoice）
-├── android/        # Android 端（Kotlin + Jetpack Compose + OkHttp4 + ZXing）
-├── docs/           # 架构、配对使用说明与测试验收记录
-├── LICENSE         # MIT 许可证（完整保留原作者 PPory 版权声明）
-└── UPSTREAM.md     # 上游基准版本、提交记录与改动说明
+├── desktop/            # Windows 端（Electron + TypeScript + Preact + sherpa-onnx SenseVoice）
+├── android/            # Android 端（Kotlin + Jetpack Compose + OkHttp4 + ZXing）
+├── shared-rules/       # Windows 与 Android 共享学科规则库（subject-rules.json）
+├── docs/               # 架构、配对使用说明与测试验收记录
+├── LICENSE             # MIT 许可证（完整保留原作者 PPory 版权声明）
+└── UPSTREAM.md         # 上游基准版本、参考开源项目致谢与改动说明
 ```
 
 ---
 
-## 从源码构建
+## 从源码构建与测试
 
 ### 1. 准备本地 SenseVoice 模型（Windows 离线识别）
-因模型体积超过 GitHub 单文件限制（~230 MB），仓库未直接包含模型权重。请下载上游 [sherpa-onnx SenseVoice int8 模型](https://github.com/k2-fsa/sherpa-onnx/releases)（`sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09`），将 `model.int8.onnx` 与 `tokens.txt` 放入：
+下载上游 [sherpa-onnx SenseVoice int8 模型](https://github.com/k2-fsa/sherpa-onnx/releases)（`sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09`），将 `model.int8.onnx` 与 `tokens.txt` 放入：
 
 ```text
 desktop/data/models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/
 ```
 
-### 2. 构建 Windows 端（Node.js 20+）
+### 2. 构建与测试 Windows 端（Node.js 22+ / 26+）
 
 ```bash
 cd desktop
 npm install
 npm run typecheck
+npm run test:v050
 npm run test:lan
 npm run test:paste
+npm run test:db
+npm run bench:v050
 npm run dist
 ```
 
-### 3. 构建 Android 端（JDK 17 + Android SDK 34）
+### 3. 构建与测试 Android 端（JDK 17 + Android SDK 34）
 
 ```bash
 cd android
-./gradlew testDebugUnitTest assembleRelease
+./gradlew testDebugUnitTest
+# 使用正式 keystore.properties 构建：
+./gradlew assembleRelease
+# 仅在需要兼容老版本（v0.3.0~v0.4.x）开发签名原地覆盖安装时显式启用：
+./gradlew -PallowDebugReleaseSigning=true assembleRelease
 ```
 
 ---
@@ -73,13 +82,13 @@ cd android
 ## 虚拟音频驱动说明（电脑通用麦克风模式）
 
 「电脑通用麦克风」模式需要一块 Windows 合法数字签名的虚拟音频线驱动，推荐使用 **VB-CABLE**：
-- **官方来源**：[https://vb-audio.com/Cable/](https://vb-audio.com/Cable/)（`www.vb-cable.com`）
-- **许可说明**：VB-CABLE 为 VB-Audio 捐赠软件（Donationware），**本仓库与发行包不打包、不集成该驱动**，请用户自行从官网下载安装；安装/卸载均使用官方安装程序完成。
+- **官方来源**：[https://vb-audio.com/Cable/](https://vb-audio.com/Cable/)
+- **许可说明**：VB-CABLE 为 VB-Audio 捐赠软件，本仓库与发行包不私自打包、不集成该驱动，请用户自行从官网下载安装。
 
 ---
 
 ## 开源协议与致谢
 
 - 本项目基于 [PPory/saydra](https://github.com/PPory/saydra)（commit `8f40677c22` / `v0.2.20`）衍生开发，遵循 **MIT License**（详见 [LICENSE](./LICENSE) 与 [UPSTREAM.md](./UPSTREAM.md)），完整保留原作者版权与许可声明。
-- 无广告 SDK、无账号门槛、不依赖 WO Mic。
-- 虚拟音频线引导、抖动缓冲与指定端点设计参考了开源社区实践（未复制任何 GPL 代码）。
+- `v0.5.0` 语音识别三链路架构、防幻觉提示词隔离、多层热词能力矩阵与独立评测方法参考了开源项目 [zephyr4123/speakmore](https://github.com/zephyr4123/speakmore)（MIT License），仅学习其公开架构设计与开源实践，未嵌入或依赖任何私有云端服务。
+- 无广告、无会员、无登录系统、不依赖 WO Mic。

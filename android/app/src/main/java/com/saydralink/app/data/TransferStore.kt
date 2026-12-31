@@ -46,8 +46,36 @@ class TransferStore(context: Context) {
         }
 
         /**
+         * 并发安全的同名文件不覆盖原子分配：
+         * 通过 @Synchronized + createNewFile() 原子排他占位，彻底杜绝多线程并发下载同名文件覆盖竞争。
+         */
+        @Synchronized
+        fun allocateUniqueFileAtomic(dir: File, rawFileName: String): File {
+            dir.mkdirs()
+            val safe = sanitizeFileName(rawFileName)
+            val dot = safe.lastIndexOf('.')
+            val stem = if (dot > 0) safe.substring(0, dot) else safe
+            val ext = if (dot > 0) safe.substring(dot) else ""
+
+            for (i in 0 until 10_000) {
+                val candidateName = if (i == 0) safe else "$stem ($i)$ext"
+                val candidate = File(dir, candidateName)
+                val part = File(dir, "$candidateName.part")
+                if (!candidate.exists() && !part.exists()) {
+                    if (runCatching { candidate.createNewFile() }.getOrDefault(false)) {
+                        return candidate
+                    }
+                }
+            }
+            val fallback = File(dir, "${stem}_${System.currentTimeMillis()}$ext")
+            runCatching { fallback.createNewFile() }
+            return fallback
+        }
+
+        /**
          * 同名文件不覆盖分配：若 `doc.pdf` 或 `doc.pdf.part` 已存在，依次分配 `doc (1).pdf`、`doc (2).pdf`。
          */
+        @Synchronized
         fun allocateUniqueFile(dir: File, rawFileName: String): File {
             dir.mkdirs()
             val safe = sanitizeFileName(rawFileName)

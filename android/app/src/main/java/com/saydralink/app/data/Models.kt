@@ -6,8 +6,9 @@ package com.saydralink.app.data
 enum class AppMode(val wireValue: String, val label: String, val shortLabel: String) {
     MIC("mic", "手机麦克风（Saydra 听写）", "听写"),
     SYSTEM_MIC("system_mic", "电脑通用麦克风（只传声音）", "通用麦"),
-    TEXT("text", "传文字（仅发纯文本）", "传文字"),
-    TRANSFER("transfer", "剪贴板与互传（双向文字/图片/文件）", "互传")
+    TEXT("text", "传文字（学科转换 + 纯文本）", "传文字"),
+    CLIPBOARD("clipboard", "万能剪贴板（历史、收藏、隐私与快传）", "剪贴板"),
+    TRANSFER("transfer", "文件双向互传（图片 / PDF / ZIP）", "互传")
 }
 
 /**

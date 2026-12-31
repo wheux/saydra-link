@@ -168,3 +168,41 @@ export const TRANSFER_IPC = {
   resetReceiveDir: 'transfer:reset-receive-dir',
   readImagePreview: 'transfer:read-image-preview'
 } as const
+
+export const CLIPBOARD_IPC = {
+  list: 'clip:list',
+  stats: 'clip:stats',
+  changed: 'clip:changed',
+  copyAndPaste: 'clip:copy-and-paste',
+  copyOnly: 'clip:copy-only',
+  sendToPhone: 'clip:send-to-phone',
+  sendCurrentToPhone: 'clip:send-current-to-phone',
+  toggleFavorite: 'clip:toggle-favorite',
+  togglePinned: 'clip:toggle-pinned',
+  deleteIds: 'clip:delete-ids',
+  clearHistory: 'clip:clear-history',
+  cleanCache: 'clip:clean-cache',
+  saveImageAs: 'clip:save-image-as',
+  readImage: 'clip:read-image',
+  pauseSync: 'clip:pause-sync',
+  resumeSync: 'clip:resume-sync',
+  getConfig: 'clip:get-config',
+  saveConfig: 'clip:save-config',
+  openPanel: 'clip:open-panel',
+  closePanel: 'clip:close-panel'
+} as const
+
+export const SPEECH_IPC = {
+  getConfig: 'speech:get-config',
+  saveConfig: 'speech:save-config',
+  configChanged: 'speech:config-changed',
+  getLastResult: 'speech:get-last-result',
+  resultChanged: 'speech:result-changed',
+  retransform: 'speech:retransform',
+  confirmPaste: 'speech:confirm-paste',
+  rememberCorrection: 'speech:remember-correction',
+  syncDictToPhone: 'speech:sync-dict-to-phone',
+  listHotwordCapabilities: 'speech:hotword-caps',
+  exportDictJson: 'speech:export-dict-json',
+  importDictJson: 'speech:import-dict-json'
+} as const

@@ -86,6 +86,9 @@ class LanSessionClient(
     private val _transferAcks = MutableSharedFlow<Triple<String, String, String?>>(extraBufferCapacity = 32)
     val transferAcks: SharedFlow<Triple<String, String, String?>> = _transferAcks.asSharedFlow()
 
+    private val _dictSyncIncoming = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val dictSyncIncoming: SharedFlow<String> = _dictSyncIncoming.asSharedFlow()
+
     @Volatile private var host: PairedHost? = null
     @Volatile private var client: OkHttpClient? = null
     @Volatile private var webSocket: WebSocket? = null
@@ -398,6 +401,10 @@ class LanSessionClient(
                 val status = json.optString("status")
                 val error = if (json.isNull("error")) null else json.optString("error").takeIf { s -> s.isNotBlank() }
                 if (id.isNotBlank()) _transferAcks.tryEmit(Triple(id, status, error))
+            }
+            "dict.sync" -> {
+                val arr = json.optJSONArray("rules")
+                if (arr != null) _dictSyncIncoming.tryEmit(arr.toString())
             }
         }
     }

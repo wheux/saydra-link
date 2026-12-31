@@ -22,9 +22,11 @@ android {
         applicationId = "com.saydralink.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 5
-        versionName = "0.4.1"
+        versionCode = 6
+        versionName = "0.5.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        val hasCustomReleaseKey = keystorePropsFile.exists() && !keystoreProps.getProperty("storeFile").isNullOrBlank()
+        buildConfigField("boolean", "IS_LEGACY_COMPAT_SIGNING", (!hasCustomReleaseKey).toString())
     }
 
     signingConfigs {
@@ -45,9 +47,19 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // 默认沿用与 v0.3.0 一致的开发签名确保可直接覆盖现有 APK 不丢配对；
-            // 如配置了本地 keystore.properties 则切换为正式发布签名（配合应用内加密迁移包保留配对与草稿）。
-            signingConfig = signingConfigs.findByName("releaseCustom") ?: signingConfigs.getByName("debug")
+            // 安全修复（风险 1）：禁止在未配置正式 keystore 时静默回退 Debug 签名！
+            // - 配置了 android/keystore.properties 时使用正式发布签名；
+            // - 如确需兼容 v0.3.0/v0.4.x 已安装旧版直接覆盖升级，须显式传入 -PallowDebugReleaseSigning=true
+            //   （或环境变量 SAYDRA_ALLOW_DEBUG_RELEASE_SIGNING=true），否则 release 组装任务将报错拦截。
+            val customSigning = signingConfigs.findByName("releaseCustom")
+            val allowLegacyCompat =
+                (project.findProperty("allowDebugReleaseSigning")?.toString()?.equals("true", ignoreCase = true) == true) ||
+                System.getenv("SAYDRA_ALLOW_DEBUG_RELEASE_SIGNING")?.equals("true", ignoreCase = true) == true
+            if (customSigning != null) {
+                signingConfig = customSigning
+            } else if (allowLegacyCompat) {
+                signingConfig = signingConfigs.getByName("debug")
+            }
         }
     }
 
@@ -68,6 +80,26 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+    }
+}
+
+gradle.taskGraph.whenReady {
+    val wantsReleasePackage = allTasks.any {
+        it.name.equals("assembleRelease", ignoreCase = true) ||
+            it.name.equals("bundleRelease", ignoreCase = true) ||
+            it.name.equals("packageRelease", ignoreCase = true)
+    }
+    if (wantsReleasePackage) {
+        val hasCustomReleaseKey = keystorePropsFile.exists() && !keystoreProps.getProperty("storeFile").isNullOrBlank()
+        val allowLegacyCompat =
+            (project.findProperty("allowDebugReleaseSigning")?.toString()?.equals("true", ignoreCase = true) == true) ||
+                System.getenv("SAYDRA_ALLOW_DEBUG_RELEASE_SIGNING")?.equals("true", ignoreCase = true) == true
+        if (!hasCustomReleaseKey && !allowLegacyCompat) {
+            throw org.gradle.api.GradleException(
+                "安全拦截（风险 1 修复）：未检测到 android/keystore.properties，已禁止静默回退 Debug 签名或产出未签名 Release APK。" +
+                    "请配置正式 keystore.properties；如确需兼容 v0.3.0~v0.4.x 已安装旧版直接覆盖升级，请显式传入 -PallowDebugReleaseSigning=true。"
+            )
         }
     }
 }

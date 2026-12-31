@@ -36,6 +36,16 @@ import type {
   TransferState,
   VirtualAudioDeviceInfo
 } from '../shared/lan-types'
+import type { ModelHotwordCapability } from '../shared/hotwords'
+import type { FormulaOutputFormat, SubjectDictRule, SubjectMode } from '../shared/speech-engine'
+import type {
+  ClipboardCacheStats,
+  ClipboardHistoryItem,
+  ClipboardQuery,
+  SpeechResultSnapshot,
+  SubjectSpeechConfig,
+  UniversalClipboardConfig
+} from '../shared/v050-types'
 import type { LiveText } from '../shared/live-text'
 
 type Result = { ok: boolean; message: string }
@@ -143,6 +153,45 @@ declare global {
       transferChooseReceiveDir(): Promise<{ ok: boolean; canceled?: boolean; message?: string; state?: TransferState }>
       transferResetReceiveDir(): Promise<TransferState | null>
       transferReadImagePreview(id: string): Promise<string | null>
+      // v0.5.0 万能剪贴板
+      clipboardList(query?: ClipboardQuery): Promise<ClipboardHistoryItem[]>
+      clipboardStats(): Promise<ClipboardCacheStats | null>
+      onClipboardChanged(cb: () => void): void
+      onClipboardOpenPanel(cb: () => void): void
+      clipboardCopyOnly(id: string): Promise<boolean>
+      clipboardCopyAndPaste(id: string): Promise<boolean>
+      clipboardSendToPhone(id: string): Promise<Result>
+      clipboardSendCurrentToPhone(): Promise<Result>
+      clipboardToggleFavorite(id: string): Promise<ClipboardHistoryItem | null>
+      clipboardTogglePinned(id: string): Promise<ClipboardHistoryItem | null>
+      clipboardDeleteIds(ids: string[]): Promise<number>
+      clipboardClearHistory(keepFavorites?: boolean): Promise<number>
+      clipboardCleanCache(includeNonFavImages?: boolean): Promise<{ removedFiles: number; freedBytes: number }>
+      clipboardSaveImageAs(id: string): Promise<Result>
+      clipboardReadImage(id: string): Promise<string | null>
+      clipboardGetConfig(): Promise<UniversalClipboardConfig>
+      clipboardSaveConfig(patch: Partial<UniversalClipboardConfig>): Promise<UniversalClipboardConfig>
+      clipboardPauseSync(durationMs: number | 'forever'): Promise<UniversalClipboardConfig>
+      clipboardResumeSync(): Promise<UniversalClipboardConfig>
+      clipboardClosePanel(): void
+      // v0.5.0 学科语音输入与词典增强
+      speechGetConfig(): Promise<SubjectSpeechConfig>
+      speechSaveConfig(patch: Partial<SubjectSpeechConfig>): Promise<SubjectSpeechConfig>
+      onSpeechConfigChanged(cb: (cfg: SubjectSpeechConfig) => void): void
+      speechGetLastResult(): Promise<SpeechResultSnapshot | null>
+      onSpeechResultChanged(cb: (snap: SpeechResultSnapshot | null) => void): void
+      speechRetransform(params: {
+        rawText: string
+        subject?: SubjectMode
+        format?: FormulaOutputFormat
+        useAi?: boolean
+      }): Promise<SpeechResultSnapshot>
+      speechConfirmPaste(text: string): Promise<Result>
+      speechRememberCorrection(rule: Omit<SubjectDictRule, 'id'>): Promise<SubjectSpeechConfig>
+      speechSyncDictToPhone(): Promise<Result>
+      speechListHotwordCapabilities(): Promise<ModelHotwordCapability[]>
+      speechExportDictJson(): Promise<Result>
+      speechImportDictJson(): Promise<Result>
     }
   }
 }

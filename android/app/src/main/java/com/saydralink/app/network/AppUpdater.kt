@@ -97,7 +97,9 @@ object AppUpdater {
         val apkUrl = obj.optString("apkUrl").trim()
         val apkName = obj.optString("apkFileName").trim().ifBlank { "SaydraLink-$versionName-release.apk" }
         if (versionName.isBlank() || apkUrl.isBlank()) return null
-        val sha256 = obj.optString("sha256").trim().lowercase().takeIf { it.length == 64 }
+        val sha256 = obj.optString("sha256").trim().lowercase()
+            .takeIf { Regex("^[0-9a-f]{64}$").matches(it) }
+            ?: return null
         val notesArr = obj.optJSONArray("notes") ?: JSONArray()
         val notes = buildList {
             for (i in 0 until notesArr.length()) {
@@ -210,6 +212,11 @@ object AppUpdater {
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             require(isAllowedHttpsUrl(release.apkUrl)) { "拒绝非法的 APK 下载地址" }
+            val expectedSha = release.sha256?.trim()?.lowercase().orEmpty()
+            // 安全加固（修复风险 2）：发布清单缺少合法 64 位 SHA-256 时必须拒绝下载安装
+            require(expectedSha.matches(Regex("^[0-9a-f]{64}$"))) {
+                "更新源缺少有效的 SHA-256 完整性校验值，已拒绝下载安装以保障安全"
+            }
             val dir = File(context.cacheDir, "updates").apply { mkdirs() }
             // 清理旧缓存 APK
             dir.listFiles()?.forEach { if (it.name.endsWith(".apk") || it.name.endsWith(".part")) it.delete() }
@@ -254,7 +261,7 @@ object AppUpdater {
                     }
 
                     val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-                    if (!release.sha256.isNullOrBlank() && !actualSha.equals(release.sha256, ignoreCase = true)) {
+                    if (!actualSha.equals(expectedSha, ignoreCase = true)) {
                         error("安装包 SHA-256 校验失败，已中止安装")
                     }
                     if (!partFile.renameTo(finalFile)) {

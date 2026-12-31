@@ -1,6 +1,22 @@
-// 局域网剪贴板与文件双向互传存储引擎（无 Electron 强依赖，支持流式传输、进度、重试与同名不覆盖）
-import { randomUUID } from 'node:crypto'
-import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+// 局域网剪贴板与文件双向互传存储引擎（无 Electron 强依赖）：
+// - 排他原子占位（O_CREAT|O_EXCL）彻底杜绝高并发同名文件覆盖竞争
+// - 双向大文件断点续传（带原文件身份指纹比对，防脏断点拼接）
+// - 独立文件大小与 SHA-256 完整性校验
+// - 进度广播节流（>=180ms）且仅在终态写盘，避免频繁落盘全历史
+import { createHash, randomUUID } from 'node:crypto'
+import {
+  closeSync,
+  createReadStream,
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync
+} from 'node:fs'
 import { basename, dirname, extname, join, resolve } from 'node:path'
 import type { Readable } from 'node:stream'
 import type {
@@ -13,7 +29,20 @@ import type {
 
 export const MAX_TRANSFER_FILE_BYTES = 512 * 1024 * 1024 // 单文件上限 512 MB
 export const MAX_TRANSFER_HISTORY = 120
+const PROGRESS_EMIT_INTERVAL_MS = 180
 const WINDOWS_RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i
+
+interface ActiveUploadSession {
+  id: string
+  fileName: string
+  fullPath: string
+  partPath: string
+  fingerprint: string // 绑定原文件身份（如 size:sha256 或 size:name）
+  expectedSize: number
+  expectedSha256?: string
+  receivedBytes: number
+  updatedAt: number
+}
 
 /**
  * 清洗外部传入文件名：剥离目录穿越片段、非法字符与 Windows 保留名，避免路径穿越或写盘报错。
@@ -88,13 +117,28 @@ export function isImageMimeOrName(mimeType: string, fileName: string): boolean {
 }
 
 /**
- * 同名文件不覆盖分配器：若目标文件或对应 .part 临时文件已存在，自动编号为 `name (1).ext`、`name (2).ext`...
+ * 流式计算本地文件 SHA-256（大文件不占内存）。
  */
-export function allocateUniqueFilePath(
+export function computeFileSha256(filePath: string): Promise<string> {
+  return new Promise((resolveHash, rejectHash) => {
+    const hash = createHash('sha256')
+    const rs = createReadStream(filePath)
+    rs.on('data', (chunk) => hash.update(chunk))
+    rs.on('error', rejectHash)
+    rs.on('end', () => resolveHash(hash.digest('hex')))
+  })
+}
+
+/**
+ * 并发安全的同名文件不覆盖分配器：
+ * 通过文件系统 `openSync(partPath, 'wx')`（O_CREAT | O_EXCL）原子排他创建 .part 占位文件，
+ * 即使 10 个同名文件同时到达也绝无竞争覆盖风险。
+ */
+export function allocateUniqueFilePathAtomic(
   dir: string,
   rawFileName: string,
   reservedPaths: Set<string> = new Set()
-): { fileName: string; fullPath: string } {
+): { fileName: string; fullPath: string; partPath: string } {
   mkdirSync(dir, { recursive: true })
   const safeName = sanitizeFileName(rawFileName)
   const ext = extname(safeName)
@@ -103,19 +147,42 @@ export function allocateUniqueFilePath(
   for (let i = 0; i < 10_000; i++) {
     const candidateName = i === 0 ? safeName : `${stem} (${i})${ext}`
     const candidatePath = resolve(dir, candidateName)
-    if (
-      !existsSync(candidatePath) &&
-      !existsSync(`${candidatePath}.part`) &&
-      !reservedPaths.has(candidatePath.toLowerCase())
-    ) {
-      reservedPaths.add(candidatePath.toLowerCase())
-      return { fileName: candidateName, fullPath: candidatePath }
+    const partPath = `${candidatePath}.part`
+    const key = candidatePath.toLowerCase()
+    if (reservedPaths.has(key) || existsSync(candidatePath)) continue
+    try {
+      const fd = openSync(partPath, 'wx')
+      closeSync(fd)
+      reservedPaths.add(key)
+      return { fileName: candidateName, fullPath: candidatePath, partPath }
+    } catch (err: any) {
+      if (err?.code === 'EEXIST') continue
+      throw err
     }
   }
-  const fallbackName = `${stem}_${Date.now()}${ext}`
+  const fallbackName = `${stem}_${Date.now()}_${Math.floor(Math.random() * 1000)}${ext}`
   const fallbackPath = resolve(dir, fallbackName)
+  const partPath = `${fallbackPath}.part`
+  const fd = openSync(partPath, 'wx')
+  closeSync(fd)
   reservedPaths.add(fallbackPath.toLowerCase())
-  return { fileName: fallbackName, fullPath: fallbackPath }
+  return { fileName: fallbackName, fullPath: fallbackPath, partPath }
+}
+
+/**
+ * 向下兼容旧导出名。
+ */
+export function allocateUniqueFilePath(
+  dir: string,
+  rawFileName: string,
+  reservedPaths: Set<string> = new Set()
+): { fileName: string; fullPath: string } {
+  const { fileName, fullPath, partPath } = allocateUniqueFilePathAtomic(dir, rawFileName, reservedPaths)
+  // 旧调用方仅需唯一路径时立即清理临时占位
+  try {
+    if (existsSync(partPath)) unlinkSync(partPath)
+  } catch {}
+  return { fileName, fullPath }
 }
 
 export interface TransferStoreOptions {
@@ -133,8 +200,11 @@ export class TransferStore {
   private receiveDir: string
   private readonly reservedPaths = new Set<string>()
   private readonly activeIds = new Set<string>()
+  private readonly uploadSessions = new Map<string, ActiveUploadSession>()
+  private readonly fileShaCache = new Map<string, { size: number; mtimeMs: number; sha256: string }>()
   private clipboardSyncEnabled: boolean
   private items: TransferItem[] = []
+  private lastEmitAt = 0
 
   constructor(private readonly opts: TransferStoreOptions) {
     this.metaFile = join(opts.dataDir, 'lan-transfers.json')
@@ -146,7 +216,6 @@ export class TransferStore {
     try {
       mkdirSync(this.receiveDir, { recursive: true })
     } catch {
-      // 若自定义目录所在盘符暂不可用，自动回退默认接收目录避免服务无法启动
       this.receiveDir = this.defaultReceiveDir
       mkdirSync(this.receiveDir, { recursive: true })
     }
@@ -166,9 +235,6 @@ export class TransferStore {
     return this.receiveDir
   }
 
-  /**
-   * 实时切换手机传文件保存目录（先验证目录可创建且具备写入权限；已有历史记录保留各自原路径）。
-   */
   setReceiveDir(nextDir: string): TransferState {
     const clean = nextDir.trim()
     const target = clean ? resolve(clean) : this.defaultReceiveDir
@@ -181,7 +247,7 @@ export class TransferStore {
       throw new Error(`所选目录不可写，请更换其他文件夹：${err instanceof Error ? err.message : String(err)}`)
     }
     this.receiveDir = target
-    this.emit()
+    this.emit(true)
     return this.getState()
   }
 
@@ -192,7 +258,7 @@ export class TransferStore {
 
   setClipboardSyncEnabled(enabled: boolean): TransferState {
     this.clipboardSyncEnabled = Boolean(enabled)
-    this.emit()
+    this.emit(true)
     return this.getState()
   }
 
@@ -212,16 +278,63 @@ export class TransferStore {
   }
 
   /**
-   * 仅允许已配对设备下载由电脑端主动登记发送的 pc_to_phone 条目，且校验文件在磁盘上确实存在。
+   * 查询服务端某次大文件上传的断点续传状态（需携带原文件身份指纹比对）。
    */
-  resolveDownloadableItem(id: string): { item: TransferItem; filePath: string; fileName: string; mimeType: string; size: number } | null {
+  getUploadResumeStatus(id: string): {
+    exists: boolean
+    completed: boolean
+    offset: number
+    fingerprint?: string
+    fileName?: string
+  } {
+    const done = this.items.find((x) => x.id === id && x.status === 'done' && x.localPath && existsSync(x.localPath))
+    if (done) {
+      return { exists: true, completed: true, offset: done.size ?? 0, fileName: done.fileName }
+    }
+    const sess = this.uploadSessions.get(id)
+    if (sess && existsSync(sess.partPath)) {
+      const actualLen = statSync(sess.partPath).size
+      sess.receivedBytes = actualLen
+      return {
+        exists: true,
+        completed: false,
+        offset: actualLen,
+        fingerprint: sess.fingerprint,
+        fileName: sess.fileName
+      }
+    }
+    return { exists: false, completed: false, offset: 0 }
+  }
+
+  /**
+   * 解析电脑端待下载文件，并按需流式计算并缓存 SHA-256 与文件身份指纹（用于校验与断点续传）。
+   */
+  async resolveDownloadableItem(id: string): Promise<{
+    item: TransferItem
+    filePath: string
+    fileName: string
+    mimeType: string
+    size: number
+    sha256: string
+    fingerprint: string
+  } | null> {
     const found = this.items.find((x) => x.id === id && x.direction === 'pc_to_phone' && x.kind !== 'text')
     if (!found || !found.localPath || !existsSync(found.localPath)) return null
     const st = statSync(found.localPath)
     if (!st.isFile()) return null
     const fileName = found.fileName || basename(found.localPath)
     const mimeType = guessMimeType(fileName, found.mimeType)
-    return { item: { ...found }, filePath: found.localPath, fileName, mimeType, size: st.size }
+
+    const cached = this.fileShaCache.get(found.localPath)
+    let sha256: string
+    if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
+      sha256 = cached.sha256
+    } else {
+      sha256 = await computeFileSha256(found.localPath)
+      this.fileShaCache.set(found.localPath, { size: st.size, mtimeMs: st.mtimeMs, sha256 })
+    }
+    const fingerprint = `${st.size}:${sha256}`
+    return { item: { ...found }, filePath: found.localPath, fileName, mimeType, size: st.size, sha256, fingerprint }
   }
 
   createPcTextItem(params: {
@@ -262,6 +375,10 @@ export class TransferStore {
     const fileName = `screenshot_${stamp}.png`
     const localPath = join(this.getOutgoingDir(), `${id}.png`)
     writeFileSync(localPath, params.pngBuffer)
+    const sha256 = createHash('sha256').update(params.pngBuffer).digest('hex')
+    const st = statSync(localPath)
+    this.fileShaCache.set(localPath, { size: st.size, mtimeMs: st.mtimeMs, sha256 })
+
     const item: TransferItem = {
       id,
       direction: 'pc_to_phone',
@@ -352,40 +469,100 @@ export class TransferStore {
   }
 
   /**
-   * 流式接收手机上传的图片或文件，自动保证同名文件不覆盖并实时通知进度。
+   * 流式接收手机上传的图片或文件：
+   * - 排他原子占位防止并发同名覆盖
+   * - 支持大文件断点续传（uploadOffset > 0 时严格比对 fileFingerprint）
+   * - 结束后独立校验文件字节大小与 SHA-256（若提供），校验不通过自动清理并拒绝落盘
    */
   async receiveUploadStream(params: {
     id: string
     rawFileName: string
     mimeType?: string
     expectedSize?: number
+    expectedSha256?: string
+    uploadOffset?: number
+    fileFingerprint?: string
     kindHint?: TransferKind
     source?: TransferSource
     deviceId?: string
     deviceName?: string
     stream: Readable
     onProgress?: (transferred: number, total: number) => void
-  }): Promise<{ item: TransferItem; duplicate: boolean }> {
+  }): Promise<{ item: TransferItem; duplicate: boolean; sha256: string; statusCode?: number }> {
     const transferId = params.id || randomUUID()
     const existing = this.items.find((x) => x.id === transferId)
     if (existing && existing.status === 'done' && existing.localPath && existsSync(existing.localPath)) {
-      // 幂等保护：已完成的 transferId 消费完流但不覆盖也不重复创建
       params.stream.resume()
-      return { item: { ...existing }, duplicate: true }
+      const sha = await computeFileSha256(existing.localPath).catch(() => '')
+      return { item: { ...existing }, duplicate: true, sha256: sha }
     }
 
-    if (params.expectedSize && params.expectedSize > MAX_TRANSFER_FILE_BYTES) {
-      throw new Error(`上传文件超过上限（${Math.round(MAX_TRANSFER_FILE_BYTES / 1024 / 1024)} MB）`)
+    const expectedSize = params.expectedSize && params.expectedSize > 0 ? params.expectedSize : 0
+    if (expectedSize > MAX_TRANSFER_FILE_BYTES) {
+      throw Object.assign(
+        new Error(`上传文件超过上限（${Math.round(MAX_TRANSFER_FILE_BYTES / 1024 / 1024)} MB）`),
+        { statusCode: 413 }
+      )
     }
 
+    const offset = Math.max(0, Math.floor(params.uploadOffset ?? 0))
+    const fingerprint = (
+      params.fileFingerprint?.trim() ||
+      `${expectedSize}:${params.expectedSha256?.toLowerCase() || sanitizeFileName(params.rawFileName)}`
+    )
     const mimeType = guessMimeType(params.rawFileName, params.mimeType)
     const kind: TransferKind =
       params.kindHint === 'image' || isImageMimeOrName(mimeType, params.rawFileName) ? 'image' : 'file'
 
-    const { fileName, fullPath } = allocateUniqueFilePath(this.getReceiveDir(), params.rawFileName, this.reservedPaths)
-    const partPath = `${fullPath}.part`
-    const now = Date.now()
+    let session = this.uploadSessions.get(transferId)
+    let fileName: string
+    let fullPath: string
+    let partPath: string
+    let appendMode = false
 
+    if (offset > 0) {
+      // 断点续传必须命中同 transferId、同原文件身份指纹且本地 .part 长度正好等于 offset
+      if (!session || !existsSync(session.partPath)) {
+        throw Object.assign(new Error('断点不存在或已失效，请从头重新上传'), { statusCode: 409 })
+      }
+      if (session.fingerprint !== fingerprint) {
+        throw Object.assign(new Error('断点与原文件身份不匹配，已拒绝续传以防数据损坏'), { statusCode: 409 })
+      }
+      const currentPartLen = statSync(session.partPath).size
+      if (currentPartLen !== offset) {
+        throw Object.assign(
+          new Error(`续传偏移不一致（服务端=${currentPartLen}，请求=${offset}）`),
+          { statusCode: 409 }
+        )
+      }
+      fileName = session.fileName
+      fullPath = session.fullPath
+      partPath = session.partPath
+      appendMode = true
+    } else {
+      // 从头上传：如果旧断点存在则先清理
+      if (session) {
+        this.cleanupUploadSession(transferId, true)
+      }
+      const allocated = allocateUniqueFilePathAtomic(this.getReceiveDir(), params.rawFileName, this.reservedPaths)
+      fileName = allocated.fileName
+      fullPath = allocated.fullPath
+      partPath = allocated.partPath
+      session = {
+        id: transferId,
+        fileName,
+        fullPath,
+        partPath,
+        fingerprint,
+        expectedSize,
+        expectedSha256: params.expectedSha256?.toLowerCase(),
+        receivedBytes: 0,
+        updatedAt: Date.now()
+      }
+      this.uploadSessions.set(transferId, session)
+    }
+
+    const now = Date.now()
     const initial: TransferItem = {
       id: transferId,
       direction: 'phone_to_pc',
@@ -397,17 +574,17 @@ export class TransferStore {
       deviceName: params.deviceName,
       fileName,
       mimeType,
-      size: params.expectedSize && params.expectedSize > 0 ? params.expectedSize : 0,
-      transferredBytes: 0,
+      size: expectedSize,
+      transferredBytes: offset,
       localPath: fullPath,
       source: params.source ?? 'manual'
     }
     this.activeIds.add(transferId)
     this.upsert(initial, false)
 
-    let transferred = 0
+    let transferred = offset
     let lastEmitAt = 0
-    const ws = createWriteStream(partPath)
+    const ws = createWriteStream(partPath, { flags: appendMode ? 'a' : 'w' })
 
     try {
       await new Promise<void>((resolveWrite, rejectWrite) => {
@@ -416,9 +593,10 @@ export class TransferStore {
           if (settled) return
           settled = true
           try {
-            ws.destroy()
-          } catch {}
-          rejectWrite(err)
+            ws.end(() => rejectWrite(err))
+          } catch {
+            rejectWrite(err)
+          }
         }
 
         ws.on('error', fail)
@@ -432,9 +610,9 @@ export class TransferStore {
             return
           }
           const t = Date.now()
-          if (t - lastEmitAt >= 120) {
+          if (t - lastEmitAt >= PROGRESS_EMIT_INTERVAL_MS) {
             lastEmitAt = t
-            const total = Math.max(initial.size ?? 0, transferred)
+            const total = Math.max(expectedSize, transferred)
             this.updateProgress(transferId, { transferredBytes: transferred, size: total, status: 'transferring' }, false)
             params.onProgress?.(transferred, total)
           }
@@ -447,38 +625,97 @@ export class TransferStore {
         params.stream.pipe(ws)
       })
 
+      // 独立完整性校验 1：检查落盘文件实际大小
+      const finalPartSize = statSync(partPath).size
+      session.receivedBytes = finalPartSize
+      session.updatedAt = Date.now()
+      if (expectedSize > 0 && finalPartSize !== expectedSize) {
+        // 未传完（如中途断流）：保留 .part 以便客户端查询 /upload-status/:id 后断点续传！
+        this.activeIds.delete(transferId)
+        const errMsg = `文件传输未完成（已接收 ${finalPartSize}/${expectedSize} 字节，可断点续传）`
+        this.upsert(
+          {
+            ...initial,
+            status: 'error',
+            transferredBytes: finalPartSize,
+            updatedAt: Date.now(),
+            error: errMsg
+          },
+          true
+        )
+        throw Object.assign(new Error(errMsg), { statusCode: 422 })
+      }
+
+      // 独立完整性校验 2：独立重算落盘文件 SHA-256 并与客户端声明哈希比对
+      const actualSha256 = await computeFileSha256(partPath)
+      const declaredSha = (params.expectedSha256 || session.expectedSha256 || '').trim().toLowerCase()
+      if (declaredSha && actualSha256 !== declaredSha) {
+        this.cleanupUploadSession(transferId, true)
+        this.activeIds.delete(transferId)
+        const errMsg = '文件 SHA-256 完整性校验失败，已清理损坏临时文件，请重新发送'
+        this.upsert(
+          {
+            ...initial,
+            status: 'error',
+            transferredBytes: 0,
+            updatedAt: Date.now(),
+            error: errMsg
+          },
+          true
+        )
+        throw Object.assign(new Error(errMsg), { statusCode: 422 })
+      }
+
       renameSync(partPath, fullPath)
-      this.reservedPaths.delete(fullPath.toLowerCase())
+      this.cleanupUploadSession(transferId, false)
       this.activeIds.delete(transferId)
       const finished: TransferItem = {
         ...initial,
         status: 'done',
-        size: transferred,
-        transferredBytes: transferred,
+        size: finalPartSize,
+        transferredBytes: finalPartSize,
         updatedAt: Date.now(),
         error: undefined
       }
       this.upsert(finished, true)
-      params.onProgress?.(transferred, transferred)
-      return { item: finished, duplicate: false }
-    } catch (err) {
-      this.reservedPaths.delete(fullPath.toLowerCase())
+      params.onProgress?.(finalPartSize, finalPartSize)
+      return { item: finished, duplicate: false, sha256: actualSha256 }
+    } catch (err: any) {
       this.activeIds.delete(transferId)
-      try {
-        if (existsSync(partPath)) unlinkSync(partPath)
-      } catch {}
+      // 若属于可续传的连接中断且有部分已落盘字节，保留 .part 供续传；否则清理
+      const partExists = existsSync(partPath)
+      const keptSize = partExists ? statSync(partPath).size : 0
+      const keepForResume = Boolean(expectedSize > 0 && keptSize > 0 && keptSize < expectedSize && err?.statusCode !== 422)
+      if (!keepForResume && err?.statusCode !== 422) {
+        this.cleanupUploadSession(transferId, true)
+      } else if (session) {
+        session.receivedBytes = keptSize
+        session.updatedAt = Date.now()
+      }
       const message = err instanceof Error ? err.message : String(err)
       this.upsert(
         {
           ...initial,
           status: 'error',
-          transferredBytes: transferred,
+          transferredBytes: keepForResume ? keptSize : transferred,
           updatedAt: Date.now(),
           error: message
         },
         true
       )
       throw err
+    }
+  }
+
+  private cleanupUploadSession(transferId: string, deletePartFile: boolean): void {
+    const sess = this.uploadSessions.get(transferId)
+    if (!sess) return
+    this.uploadSessions.delete(transferId)
+    this.reservedPaths.delete(sess.fullPath.toLowerCase())
+    if (deletePartFile) {
+      try {
+        if (existsSync(sess.partPath)) unlinkSync(sess.partPath)
+      } catch {}
     }
   }
 
@@ -530,7 +767,7 @@ export class TransferStore {
     else if (next.status === 'done' || next.status === 'error') this.activeIds.delete(id)
     this.items[idx] = next
     if (persist) this.save()
-    this.emit()
+    this.emit(persist)
     return { ...next }
   }
 
@@ -557,19 +794,19 @@ export class TransferStore {
     const before = this.items.length
     this.items = this.items.filter((x) => x.id !== id)
     this.activeIds.delete(id)
+    this.cleanupUploadSession(id, true)
     if (this.items.length !== before) {
       this.save()
-      this.emit()
+      this.emit(true)
       return true
     }
     return false
   }
 
   clearHistory(): void {
-    // 仅清除非进行中的历史记录，不打断正在传输的任务
     this.items = this.items.filter((x) => this.activeIds.has(x.id))
     this.save()
-    this.emit()
+    this.emit(true)
   }
 
   private upsert(item: TransferItem, persist: boolean): void {
@@ -583,7 +820,7 @@ export class TransferStore {
       }
     }
     if (persist) this.save()
-    this.emit()
+    this.emit(persist)
   }
 
   private load(): void {
@@ -595,7 +832,6 @@ export class TransferStore {
         .filter((x) => x && typeof x.id === 'string' && typeof x.kind === 'string')
         .map((x: TransferItem) => ({
           ...x,
-          // 上次异常退出时未完成的任务恢复为可重试 error 状态
           status: (x.status === 'transferring' || x.status === 'pending' ? 'error' : x.status) as TransferStatus,
           error:
             x.status === 'transferring' || x.status === 'pending'
@@ -611,18 +847,22 @@ export class TransferStore {
   private save(): void {
     try {
       mkdirSync(dirname(this.metaFile), { recursive: true })
-      // 持久化时不落盘大体积缩略图以保持 JSON 轻巧，小缩略图保留
       const compact = this.items.slice(0, MAX_TRANSFER_HISTORY).map((x) => ({
         ...x,
         previewDataUrl: x.previewDataUrl && x.previewDataUrl.length <= 120_000 ? x.previewDataUrl : undefined
       }))
-      writeFileSync(this.metaFile, JSON.stringify(compact, null, 2), 'utf8')
+      const tmp = `${this.metaFile}.${process.pid}.tmp`
+      writeFileSync(tmp, JSON.stringify(compact, null, 2), 'utf8')
+      renameSync(tmp, this.metaFile)
     } catch {
       /* 忽略写盘异常避免打断主流程 */
     }
   }
 
-  private emit(): void {
+  private emit(force = false): void {
+    const now = Date.now()
+    if (!force && now - this.lastEmitAt < PROGRESS_EMIT_INTERVAL_MS) return
+    this.lastEmitAt = now
     this.opts.onStateChanged?.(this.getState())
   }
 }
