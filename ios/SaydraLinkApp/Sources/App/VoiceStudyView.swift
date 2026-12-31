@@ -4,6 +4,7 @@ struct VoiceStudyView: View {
     @ObservedObject var mic: SystemMicController
     @ObservedObject var lan: LanConnectionManager
     let study: Bool
+    @AppStorage("study.daily") private var daily = false
 
     var body: some View {
         ScrollView {
@@ -14,12 +15,28 @@ struct VoiceStudyView: View {
                 }
                 Group {
                     if study {
-                        Text("在电脑托盘打开英语精听，选择音频和字幕。")
-                        remote("重听本句", "repeat")
+                        Picker("播放器", selection: $daily) {
+                            Text("精听").tag(false)
+                            Text("每日英语").tag(true)
+                        }.pickerStyle(.segmented)
+                        if daily {
+                            Text("请先在电脑托盘允许每日英语遥控，再将听力播放器切到前台。")
+                        } else {
+                            Text("在电脑托盘打开英语精听，选择音频和字幕。")
+                            remote("重听本句", "repeat")
+                        }
                         remote("播放 / 暂停", "play")
                         HStack { remote("上一句", "previous"); remote("下一句", "next") }
                         HStack { remote("减速", "slower"); remote("加速", "faster") }
                         remote("显示 / 隐藏原文", "reveal")
+                        HStack { remote("退 5 秒", "back"); remote("进 5 秒", "forward") }
+                        if !daily {
+                            HStack { remote("收藏", "star"); remote("复习", "review") }
+                            Text("跟读前请开启通用麦。录音仅暂存在电脑本次练习中。")
+                                .font(.footnote)
+                            HStack { remote("回声跟读", "echo"); remote("结束录音", "done") }
+                            HStack { remote("播放录音", "mine"); remote("连续对比", "compare") }
+                        }
                     } else {
                         dictation
                     }
@@ -37,7 +54,7 @@ struct VoiceStudyView: View {
     }
 
     private func remote(_ title: String, _ command: String) -> some View {
-        Button { mic.control(command) } label: {
+        Button { mic.control(study && daily ? "daily." + command : command) } label: {
             Text(title).frame(maxWidth: .infinity, minHeight: 44)
         }
     }
