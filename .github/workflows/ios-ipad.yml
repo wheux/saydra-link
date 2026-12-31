@@ -30,7 +30,7 @@ permissions:
 jobs:
   build-ipados:
     name: Test SaydraLinkCore & Package iPadOS 0.7.0 IPA
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
