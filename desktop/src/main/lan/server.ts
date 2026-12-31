@@ -383,7 +383,26 @@ export class LanBridgeServer {
 
   setPrimaryDevice(deviceId: string): LanStatus {
     const trimmed = String(deviceId ?? '').trim()
-    if (trimmed && this.pairing.hasDevice(trimmed)) {
+    const next = this.clients.get(trimmed)
+    if (next?.ws.readyState === WebSocket.OPEN && this.pairing.hasDevice(trimmed)) {
+      const previous = this.audioSessions.currentDeviceId
+      if (previous && previous !== trimmed) {
+        if (this.audioSessions.currentPurpose !== 'system_mic') return this.getStatus()
+        const old = this.audioSessions.abort()
+        if (old) {
+          const result: AudioResultPayload = {
+            type: 'audio.result', sessionId: old.sessionId, purpose: 'system_mic',
+            status: 'stopped', reason: 'primary_changed'
+          }
+          this.audioResults.set(old.sessionId, result)
+          const sender = this.clients.get(previous)
+          if (sender) this.sendJson(sender.ws, result)
+          this.phoneAudioLevel = 0
+          this.activeSource = 'idle'
+          this.opts.callbacks.onAudioLevel?.(0)
+          this.opts.callbacks.onAudioCancel(old.sessionId, old.purpose, 'primary_changed')
+        }
+      }
       this.preferredPrimaryDeviceId = trimmed
       this.emitStatus()
     }
@@ -1309,7 +1328,8 @@ export class LanBridgeServer {
     })
     ws.on('message', (data, isBinary) => {
       const cur = this.clients.get(device.id)
-      if (cur && cur.ws === ws) cur.lastPongAt = Date.now()
+      if (!cur || cur.ws !== ws) return
+      cur.lastPongAt = Date.now()
       if (isBinary) {
         this.handleBinaryFrame(device.id, Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer))
       } else {
@@ -1470,10 +1490,12 @@ export class LanBridgeServer {
         return
 
       case 'audio.end':
+        if (this.audioSessions.isRecording && device.id !== this.audioSessions.currentDeviceId) return
         await this.onAudioEnd(ws, device, msg)
         return
 
       case 'audio.cancel':
+        if (device.id !== this.audioSessions.currentDeviceId) return
         this.onAudioCancel(ws, msg)
         return
 
@@ -1540,6 +1562,7 @@ export class LanBridgeServer {
       return this.sendJson(ws, { type: 'audio.rejected', sessionId: msg.sessionId, reason: localStart.error })
     }
     const hostStart = await this.opts.callbacks.onAudioStart(msg, localStart.purpose, device)
+    if (this.audioSessions.currentSessionId !== msg.sessionId) return
     if (!hostStart.ok) {
       this.audioSessions.abort(msg.sessionId)
       return this.sendJson(ws, { type: 'audio.rejected', sessionId: msg.sessionId, reason: hostStart.error })
@@ -1622,6 +1645,7 @@ export class LanBridgeServer {
 
   private onAudioCancel(ws: WebSocket, msg: AudioCancelMsg): void {
     const sid = msg.sessionId
+    if (!sid || sid !== this.audioSessions.currentSessionId) return
     const aborted = this.audioSessions.abort(sid)
     this.phoneAudioLevel = 0
     this.opts.callbacks.onAudioLevel?.(0)

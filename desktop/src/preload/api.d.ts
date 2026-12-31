@@ -206,6 +206,10 @@ declare global {
       onSpeechConfigChanged(cb: (cfg: SubjectSpeechConfig) => void): void
       speechGetLastResult(): Promise<SpeechResultSnapshot | null>
       onSpeechResultChanged(cb: (snap: SpeechResultSnapshot | null) => void): void
+      setDraftMode(enabled: boolean): void
+      onDraftPart(cb: (text: string) => void): () => void
+      composeDraft(text: string): Promise<string>
+      watchMicStatus(cb: (status: LanStatus) => void): () => void
       speechRetransform(params: {
         rawText: string
         subject?: SubjectMode

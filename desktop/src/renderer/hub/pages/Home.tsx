@@ -3,6 +3,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import type { DayActivity, HomeStats } from '../../../shared/hub'
 import type { ShortcutBindings } from '../../../shared/keys'
 import { durationParts, fmtNumber, KeyCaps, useCountUp } from '../ui'
+import type { LanStatus } from '../../../shared/lan-types'
+import { Button, useToast } from '../ui'
 import { SubjectSpeechBar } from '../components/SubjectSpeechBar'
 
 const MONTHS = ['一月', '二月', '三月', '四月', '五月', '六月', '七月', '八月', '九月', '十月', '十一月', '十二月']
@@ -194,6 +196,34 @@ function Shortcuts({ bindings }: { bindings: ShortcutBindings | null }) {
   )
 }
 
+function MicDevices() {
+  const [status, setStatus] = useState<LanStatus | null>(null)
+  const toast = useToast()
+  useEffect(() => {
+    let current = true
+    const off = window.rea.watchMicStatus(next => { current = false; setStatus(next) })
+    void window.rea.lanGetStatus().then(s => { if (current) setStatus(s) }).catch(() => {})
+    return () => { current = false; off() }
+  }, [])
+  if (!status?.devices.length) return null
+  const change = async (id: string) => {
+    try {
+      const next = await window.rea.lanSetPrimaryDevice(id)
+      setStatus(next)
+      if (next.primaryDeviceId === id) toast('主麦已切换，使用通用麦请在新设备上点开始')
+    } catch (e) { toast(e instanceof Error ? e.message : '切换失败', 'err') }
+  }
+  return <div class="mic-deck">
+    <strong>主麦克风</strong>
+    {status.devices.filter(d => d.connected).map(d =>
+      <Button key={d.id} size="sm" variant={d.isPrimary ? 'primary' : 'outline'}
+        onClick={() => { if (!d.isPrimary) void change(d.id) }}>
+        {d.isPrimary ? (status.virtualMic.streaming ? '供音中 · ' : '已选 · ') : '切换到 '}{d.name}
+      </Button>)}
+    {!status.connectedDevice && <span>暂无设备在线</span>}
+  </div>
+}
+
 export function Home({ version }: { version: number }) {
   const [stats, setStats] = useState<HomeStats | null>(null)
   const [bindings, setBindings] = useState<ShortcutBindings | null>(null)
@@ -205,6 +235,7 @@ export function Home({ version }: { version: number }) {
   return (
     <div class="page home">
       <h1 class="page-title">说话，不要打字</h1>
+      <MicDevices />
       <SubjectSpeechBar />
       <div class="home-columns">
         <div class="home-main">

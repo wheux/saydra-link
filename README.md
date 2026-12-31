@@ -1,10 +1,20 @@
-# Saydra Link (`v0.6.0`)
+# Saydra Link (`v0.7.0`)
 
 **Saydra Link** 是基于开源语音输入法 [PPory/saydra](https://github.com/PPory/saydra)（MIT License，基准版本 `v0.2.20` / commit `8f40677c22`）制作的独立增强改版，并配套原生 Android 客户端（Kotlin + Jetpack Compose）。
 
 核心目标：让你戴着蓝牙耳机高质量听 Windows 电脑声音（A2DP，不切入蓝牙免提 HFP 模式），同时通过局域网或 **USB 数据线有线直连** 在 Windows 与多台 Android 设备（手机 + 平板）间实现**多设备同时在线协同、48kHz 高清降噪电脑通用麦克风、拍题/截图数理化公式识别直传、千问实时语音识别、鼠键自由自定义语音快捷键、学科语音输入、智能口语整理、万能剪贴板与悬浮条拖拽文件快传**。
 
 ---
+
+## v0.7.0 更新
+
+- Windows 新增 AI 对话，可分段收集听写、调整顺序、对照原文和整理指令，支持说“撤回上一段”和“暂停收集”。
+- 优化口述纠错，支持时间、盘符和选项改口，保留未撤销的限制条件。
+- Windows 首页可在在线设备之间切换主麦克风。切换时结束原设备供音，新设备由用户主动开麦。
+- Android 改用底部导航和电脑端声波图标，增加 AI 草稿、收音场景和通用麦状态提示。
+- 修复通用麦切页中断。可选开启短时断线恢复，仅在前台且 30 秒内重连同一已授权电脑时生效。
+
+[iPad 客户端开发交接文档](docs/iPadOS-Handoff.md) 包含拍题分享、主麦切换和协议验收要求。iPad 客户端尚待开发。
 
 ## PR #1 复核后修改
 
@@ -89,6 +99,7 @@ npm install
 npm run sync:rules
 npm run check:rules
 npm run typecheck
+npm run test:conversation
 npm run test:v060
 npm run test:v051
 npm run test:v050

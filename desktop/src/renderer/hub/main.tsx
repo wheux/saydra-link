@@ -5,6 +5,7 @@ import { render } from 'preact'
 import { useCallback, useEffect, useState } from 'preact/hooks'
 import type { HubChange, HubPage, HubRoute, UpdateState } from '../../shared/hub'
 import { IS_MAC } from '../../shared/keys'
+import { Conversation } from './pages/Conversation'
 import { Dictionary } from './pages/Dictionary'
 import { History } from './pages/History'
 import { Home } from './pages/Home'
@@ -20,6 +21,7 @@ import './hub.css'
 
 const NAV: { key: HubPage; label: string; icon: IconName }[] = [
   { key: 'home', label: '首页', icon: 'home' },
+  { key: 'draft', label: 'AI 对话', icon: 'sparkle' },
   { key: 'ocr', label: '拍题识公式', icon: 'sparkle' },
   { key: 'clipboard', label: '万能剪贴板', icon: 'clipboard' },
   { key: 'transfer', label: '文件互传', icon: 'swap' },
@@ -145,6 +147,7 @@ function App() {
       </aside>
       <main class="content">
         {page === 'home' && <Home version={versions.history + versions.settings} />}
+        <Conversation visible={page === 'draft' && !settings && !welcome && !permissions} />
         {page === 'ocr' && <OcrStem version={versions.ocr + versions.settings} onOpenModels={() => setSettings('models')} />}
         {page === 'clipboard' && <Clipboard version={versions.clipboard + versions.settings} />}
         {page === 'transfer' && <Transfer version={versions.transfer + versions.settings} onOpenSettings={() => setSettings('settings')} />}

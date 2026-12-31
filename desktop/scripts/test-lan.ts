@@ -397,6 +397,8 @@ async function run() {
     const ackSys = await waitJson(ws, (m) => m.type === 'audio.ack' && m.sessionId === sidSysMic)
     assert.equal(ackSys.purpose, 'system_mic')
     for (let seq = 0; seq < 6; seq++) {
+      // 手机切换页面时仍上报 system_mic，原会话必须连续接收后续音频。
+      if (seq > 0) ws.send(JSON.stringify({ type: 'mode.state', mode: 'system_mic' }))
       ws.send(encodeAudioFrame(sidSysMic, seq, framePcm))
     }
     ws.send(JSON.stringify({ type: 'audio.end', sessionId: sidSysMic, totalFrames: 6, totalSamples: 3840 }))
@@ -404,10 +406,11 @@ async function run() {
     assert.equal(resSys.status, 'stopped')
     assert.equal(resSys.purpose, 'system_mic')
     assert.equal(sysMicPcmFrames, 6)
+    assert.equal(sysMicCancelCount, 0)
     assert.equal(sysMicEndCount, 1)
     assert.equal(audioEndCount, 1) // 绝未触发 Saydra 听写！
 
-    // 切走模式时若通用麦克风仍在流式传输，服务端自动清空残余音频
+    // 兼容旧手机明确上报退出通用麦模式，服务端仍清空残余音频
     const sidSysSwitch = randomUUID()
     ws.send(
       JSON.stringify({

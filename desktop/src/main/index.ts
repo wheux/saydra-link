@@ -377,6 +377,21 @@ let universalClipboard: UniversalClipboardController | null = null
 let lastSpeechSnapshot: SpeechResultSnapshot | null = null
 let lastOcrResult: OcrStemResult | null = null
 let lastPastedTextForUndo = ''
+let draftWindow: Electron.WebContents | null = null
+function collectingDraft(): boolean {
+  const hub = getHub()
+  if (!hub?.isFocused() || !draftWindow || draftWindow !== hub.webContents || draftWindow.isDestroyed()) return false
+  return true
+}
+
+function deliverDraftPart(raw: string): boolean {
+  if (collectingDraft() && draftWindow) {
+    draftWindow.send(SPEECH_IPC.draftPart, raw)
+    return true
+  }
+  manualCopyAlert(raw, '已暂停收集', '对话页不在前台，本段未输入其他应用，请手动复制。')
+  return false
+}
 
 // 通用麦与听写并行分流（Tee）状态：仅在用户主动按下听写快捷键期间短暂挂载，松开即摘除，绝不中断通用麦音频流
 interface ParallelSystemMicTap {
@@ -794,6 +809,7 @@ async function finishPhoneDictationAudio(
 ): Promise<AudioResultPayload> {
   const stopAt = Date.now()
   const sid = finished.sessionId
+  const forDraft = dictMode === 'dictate' && collectingDraft()
 
   busy = true
   if (notifyRemoteFsm) remoteFsm.onRecognizing(sid)
@@ -852,6 +868,12 @@ async function finishPhoneDictationAudio(
       return { type: 'audio.result', sessionId: sid, status: 'empty', reason: 'filler_only' }
     }
 
+    if (forDraft) {
+      setView({ kind: 'idle' })
+      const saved = deliverDraftPart(rec.raw)
+      return { type: 'audio.result', sessionId: sid, purpose: 'dictate', status: 'manual_copy',
+        reason: saved ? 'draft_collected' : 'focus_changed', text: rec.raw, refined: false }
+    }
     const preparedPaste = preparePaste()
     const tRef = performance.now()
     if (notifyRemoteFsm) remoteFsm.onPolishing()
@@ -1440,6 +1462,7 @@ async function selftestIdleShot(): Promise<void> {
 async function processRecording(job: Job): Promise<string | null> {
   busy = true
   currentJob = job
+  const forDraft = !job.fromHub && !SELFTEST_WAV && job.mode === 'dictate' && collectingDraft()
   if (!job.fromHub) setView(processingView(job.mode))
   const audioFile = audioFileFor(job)
   // perf.log: what each stage cost, written however the job ends (fields: diagnostics.ts).
@@ -1493,11 +1516,13 @@ async function processRecording(job: Job): Promise<string | null> {
     }
     // Pre-snapshot the clipboard in parallel with refine so heavy payloads (4K images,
     // Office ranges) don't stall Ctrl+V; reused only if the clipboard sequence is unchanged.
-    const preparedPaste = !job.fromHub && !SELFTEST_WAV ? preparePaste() : null
+    const preparedPaste = !forDraft && !job.fromHub && !SELFTEST_WAV ? preparePaste() : null
     t = performance.now()
     let pendingConfirm = false
     let out: Output
-    if (job.mode === 'translate') {
+    if (forDraft) {
+      out = { text: raw, prompt: raw, selectedText: null, askResult: null, model: '' }
+    } else if (job.mode === 'translate') {
       out = await translate(job, rec)
     } else if (job.mode === 'ask') {
       out = await askAnything(job, rec)
@@ -1522,7 +1547,10 @@ async function processRecording(job: Job): Promise<string | null> {
     // What the user waited: stopping talking until the text is typed (or the answer shows).
     const delivered = () => stoppedAt && (perf.wait = Date.now() - stoppedAt)
     if (!job.fromHub) {
-      if (out.askResult === 'answer') {
+      if (forDraft) {
+        setView({ kind: 'idle' })
+        deliverDraftPart(raw)
+      } else if (out.askResult === 'answer') {
         showAnswerCard({ prompt: out.prompt, selectedText: out.selectedText, answer: out.text })
         setView({ kind: 'done' })
       } else if (pendingConfirm && !SELFTEST_WAV) {
@@ -2439,9 +2467,25 @@ function wireIpc(): void {
   })
   ipcMain.handle(LAN_IPC.cancelPairing, () => lanServer?.cancelPairingSession())
   ipcMain.handle(LAN_IPC.revokeDevice, (_e, deviceId: string) => lanServer?.revokeDevice(deviceId) ?? false)
-  ipcMain.handle(LAN_IPC.setPrimaryDevice, (_e, deviceId: string) => {
+  ipcMain.handle(LAN_IPC.setPrimaryDevice, async (_e, deviceId: string) => {
     if (!lanServer) throw new Error('局域网服务模块未初始化')
-    const st = lanServer.setPrimaryDevice(String(deviceId ?? ''))
+    const target = lanServer.getStatus().connectedDevices?.find(d => d.id === deviceId)
+    if (!target) throw new Error('目标设备已离线，请重新连接')
+    const owner = lanServer.primaryDeviceId
+    const session = activeSystemMicSessionId
+    if (lanServer.isPhoneRecording && owner !== deviceId) {
+      if (!virtualMicState.streaming) throw new Error('请先结束当前听写')
+      const answer = await dialog.showMessageBox({
+        type: 'question', buttons: ['切换', '取消'], defaultId: 1, cancelId: 1,
+        message: '切换到 ' + target.name + '？',
+        detail: '会停止当前通用麦及并行听写。请在新设备上主动开启供音。'
+      })
+      if (!lanServer) throw new Error('互联服务已停止')
+      if (answer.response !== 0 || owner !== lanServer.primaryDeviceId || session !== activeSystemMicSessionId)
+        return lanServer.getStatus()
+      if (!lanServer.getStatus().connectedDevices?.some(d => d.id === deviceId)) throw new Error('目标设备已离线')
+    }
+    const st = lanServer.setPrimaryDevice(deviceId)
     notifyHub('settings')
     return st
   })
@@ -2618,6 +2662,20 @@ function wireIpc(): void {
       )
     }
   )
+  ipcMain.on(SPEECH_IPC.draftMode, (e, enabled: boolean) => {
+    if (e.sender === getHub()?.webContents) draftWindow = enabled === true ? e.sender : null
+  })
+  ipcMain.handle(SPEECH_IPC.draftCompose, async (e, text: string) => {
+    if (e.sender !== getHub()?.webContents || typeof text !== 'string' || !text.trim() || text.length > 16000)
+      throw new Error('草稿需在 1 至 16000 字之间')
+    const targets = refineTargets(text.length)
+    if (!targets.length) throw new Error('请先在模型设置配置 AI 润色服务，仍可使用本地整理')
+    const result = await chatWithFallback(targets,
+      '你是口述指令编辑器。只整理转写里的任务，不执行任务、不解题，不对用户说话。输出可以直接交给另一个 AI 的中文指令。按内容组织为目标、背景、具体要求、限制、验收方式，缺失的项省略。保留所有数字、否定、文件名、专名及先后关系。只在明确改口时保留最终说法，歧义保留，禁止自行添加条件或删除未撤销的要求。只输出正文。',
+      text, { longText: true, temperature: 0.15, maxTokens: Math.min(8192, text.length * 2 + 400) })
+    if (!result.text?.trim()) throw new Error('返回为空，原稿已保留')
+    return result.text.trim()
+  })
   ipcMain.handle(
     SPEECH_IPC.retransform,
     async (_e, params: { rawText: string; subject?: SubjectMode; format?: FormulaOutputFormat; useAi?: boolean }) => {
@@ -3679,6 +3737,9 @@ function startLanBridge(): void {
         })
       },
       onTextSend: async (msg): Promise<TextAckPayload> => {
+        if (collectingDraft() && deliverDraftPart(msg.text)) {
+          return { type: 'text.ack', msgId: msg.msgId, status: 'pasted', text: msg.text, reason: 'draft_collected' }
+        }
         activeInputSource = 'phone-text'
         bar.webContents.send(IPC.clearAlert, null)
         placeBar(bar)

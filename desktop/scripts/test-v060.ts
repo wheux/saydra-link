@@ -348,6 +348,31 @@ async function run(): Promise<void> {
       `  ✓ [3] 48kHz 20ms 高清宽频通用麦 + IMA-ADPCM 4:1 低带宽传输（SNR=${snrDb.toFixed(1)}dB）+ 48k->16k 并行听写抽取校验通过`
     )
 
+    const backup = await connectWsWithQueue(port, pairTablet.json.deviceId, pairTablet.json.deviceToken)
+    await backup.waitMsg(m => m.type === 'hello')
+    const startMic = async (c: typeof backup) => {
+      const id = randomUUID()
+      c.ws.send(JSON.stringify({ type: 'audio.start', purpose: 'system_mic', sessionId: id,
+        sampleRate: 48000, channels: 1, encoding: 'pcm_s16le', frameMs: 20 }))
+      await c.waitMsg(m => m.type === 'audio.ack' && m.sessionId === id)
+      return id
+    }
+    const prev = await startMic(connPhoneRe)
+    server.setPrimaryDevice('offline-device')
+    assert.equal(server.isPhoneRecording, true)
+    server.setPrimaryDevice(pairTablet.json.deviceId)
+    const released = await connPhoneRe.waitMsg(m => m.type === 'audio.result' && m.sessionId === prev)
+    assert.equal(released.reason, 'primary_changed')
+    assert.equal(server.primaryDeviceId, pairTablet.json.deviceId)
+    assert.equal(server.isPhoneRecording, false)
+    const current = await startMic(backup)
+    connPhoneRe.ws.send(JSON.stringify({type: 'audio.cancel', sessionId: prev}))
+    backup.ws.send(encodeAudioFrame(current, 0, raw48k))
+    backup.ws.send(JSON.stringify({type: 'audio.end', sessionId: current}))
+    assert.equal((await backup.waitMsg(m => m.type === 'audio.result' && m.sessionId === current)).status, 'stopped')
+    backup.ws.close()
+    console.log('  ✓ 供音时切换到平板，旧会话正常结束且延迟消息不打断新设备')
+
     // 4. Crossfade 交叉淡化抗抖动缓冲与软高水位时钟追帧单测
     const jb = new PcmJitterBuffer({
       sampleRate: 48_000,

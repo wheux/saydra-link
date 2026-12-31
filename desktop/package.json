@@ -1,8 +1,8 @@
 {
   "name": "saydra-link",
   "productName": "Saydra Link",
-  "version": "0.6.0",
-  "description": "Saydra Link v0.6.0：多设备同时在线协同、USB 有线直连、48kHz 宽频降噪通用麦、拍题识数理化公式、万能剪贴板与悬浮条拖拽快传",
+  "version": "0.7.0",
+  "description": "Saydra Link v0.7.0：AI 对话草稿、口述纠错、主麦切换、多设备同时在线协同、USB 有线直连、48kHz 宽频降噪通用麦、拍题识数理化公式、万能剪贴板与悬浮条拖拽快传",
   "private": true,
   "type": "module",
   "main": "out/main/index.js",
@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "sync:rules": "tsx scripts/sync-rules.ts",
     "check:rules": "tsx scripts/sync-rules.ts --check",
+    "test:conversation": "node --no-warnings --import tsx scripts/test-conversation.ts",
     "test:v060": "node --no-warnings --import tsx scripts/test-v060.ts",
     "test:pipeline": "node --use-env-proxy --no-warnings --import tsx scripts/test-pipeline.ts",
     "eval:refine": "node --use-env-proxy --no-warnings --import tsx scripts/eval-refine.ts",

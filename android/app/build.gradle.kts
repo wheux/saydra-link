@@ -21,8 +21,8 @@ android {
         applicationId = "com.saydralink.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 9
-        versionName = "0.6.0"
+        versionCode = 10
+        versionName = "0.7.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         val hasCustomReleaseKey = keystorePropsFile.exists() && !keystoreProps.getProperty("storeFile").isNullOrBlank()
         buildConfigField("boolean", "IS_LEGACY_COMPAT_SIGNING", (!hasCustomReleaseKey || keystoreProps.getProperty("legacy") == "true").toString())

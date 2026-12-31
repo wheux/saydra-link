@@ -1,5 +1,12 @@
 package com.saydralink.app.ui
 
+import androidx.compose.foundation.Image
+import androidx.compose.ui.res.painterResource
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Switch
+import com.saydralink.app.R
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -95,6 +102,7 @@ fun MainScreen(
     onRequestSysMicStart: () -> Unit,
     onStopSysMic: () -> Unit,
     onToggleSysMicMute: () -> Unit,
+    onResumeOption: (Boolean) -> Unit,
     onUpdateSysMicOptions: (Boolean, Boolean, Boolean, Boolean, Boolean) -> Unit,
     onConnectUsbWired: () -> Unit,
     onTakeOcrPhoto: () -> Unit,
@@ -155,16 +163,43 @@ fun MainScreen(
     onClipboardClearKeepFav: () -> Unit,
     onClipboardCleanCache: () -> Unit
 ) {
-    Scaffold(containerColor = MaterialTheme.colorScheme.background) { innerPadding ->
+    val modes = listOf(AppMode.MIC, AppMode.SYSTEM_MIC, AppMode.TEXT, AppMode.CLIPBOARD, AppMode.TRANSFER)
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        bottomBar = {
+            NavigationBar(containerColor = Color.White, tonalElevation = 0.dp) {
+                modes.forEach { page ->
+                    val symbol = when (page) {
+                        AppMode.MIC -> Icons.Default.Mic
+                        AppMode.SYSTEM_MIC -> Icons.Default.HeadsetMic
+                        AppMode.TEXT -> Icons.Default.EditNote
+                        AppMode.CLIPBOARD -> Icons.Default.ContentPaste
+                        AppMode.TRANSFER -> Icons.Default.SwapHoriz
+                    }
+                    NavigationBarItem(
+                        selected = state.mode == page, onClick = { onSelectMode(page) },
+                        icon = { Icon(symbol, contentDescription = null) },
+                        label = { Text(if (page == AppMode.TEXT) "AI 草稿" else page.shortLabel, maxLines = 1) }
+                    )
+                }
+            }
+        }
+    ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .imePadding()
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(androidx.compose.runtime.key(state.mode) { rememberScrollState() })
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Image(painterResource(R.drawable.saydra_icon), null, Modifier.size(36.dp))
+                Spacer(Modifier.width(10.dp))
+                Text("Saydra Link", fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                Text(if (state.mode == AppMode.TEXT) "AI 草稿" else state.mode.shortLabel, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Medium)
+            }
             ConnectionHeaderCard(
                 state = state,
                 onOpenPairing = onOpenPairing,
@@ -202,26 +237,30 @@ fun MainScreen(
                 WarningCard(title = "凭据存储提醒", body = state.storageWarning)
             }
 
-            // 模式切换：保留三个语音/文字模式 + 万能剪贴板 + 文件互传（共用一次配对，切换绝不重新配对）
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                val modes = listOf(AppMode.MIC, AppMode.SYSTEM_MIC, AppMode.TEXT, AppMode.CLIPBOARD, AppMode.TRANSFER)
-                modes.forEachIndexed { idx, mode ->
-                    SegmentedButton(
-                        selected = state.mode == mode,
-                        onClick = { onSelectMode(mode) },
-                        shape = SegmentedButtonDefaults.itemShape(index = idx, count = modes.size),
-                        icon = {
-                            val icon = when (mode) {
-                                AppMode.MIC -> Icons.Default.Mic
-                                AppMode.SYSTEM_MIC -> Icons.Default.HeadsetMic
-                                AppMode.TEXT -> Icons.Default.EditNote
-                                AppMode.CLIPBOARD -> Icons.Default.ContentPaste
-                                AppMode.TRANSFER -> Icons.Default.SwapHoriz
-                            }
-                            Icon(icon, contentDescription = null, modifier = Modifier.size(14.dp))
-                        }
+            if (state.awaitingResume) {
+                WarningCard(
+                    title = "等待恢复通用麦",
+                    body = "30 秒内重新连接原电脑后会继续供音，退到后台将取消。",
+                    actionLabel = "取消恢复",
+                    onAction = onStopSysMic
+                )
+            }
+            if (state.sysMicStreaming && state.mode != AppMode.SYSTEM_MIC) {
+                Surface(color = Color(0xFFEFF6FF), shape = RoundedCornerShape(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(mode.shortLabel, fontSize = 10.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                        Icon(
+                            if (state.sysMicMuted) Icons.Default.MicOff else Icons.Default.HeadsetMic,
+                            contentDescription = null, tint = Color(0xFF1D4ED8)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            if (state.sysMicMuted) "通用麦已静音" else "通用麦正在向电脑供音",
+                            modifier = Modifier.weight(1f), fontSize = 13.sp
+                        )
+                        TextButton(onClick = onStopSysMic) { Text("停止通用麦") }
                     }
                 }
             }
@@ -248,6 +287,7 @@ fun MainScreen(
                     onStart = onRequestSysMicStart,
                     onStop = onStopSysMic,
                     onToggleMute = onToggleSysMicMute,
+                    onResumeOption = onResumeOption,
                     onUpdateOptions = onUpdateSysMicOptions
                 )
                 AppMode.TEXT -> TextModePane(
@@ -367,6 +407,7 @@ private fun ConnectionHeaderCard(
     onOpenDiag: () -> Unit,
     onOpenUpdateDialog: () -> Unit
 ) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
     val host = state.pairedHost
     val (dotColor, title, subtitle) = when (val auth = state.authState) {
         PairedAuthState.Unpaired -> Triple(
@@ -388,7 +429,7 @@ private fun ConnectionHeaderCard(
             is ConnectionState.Connected -> Triple(
                 Color(0xFF16A34A),
                 "已连接：${c.pcName}",
-                "${c.ip}:${c.port} · 三模式共用连接"
+                "${c.ip}:${c.port} · 局域网直连"
             )
             is ConnectionState.Connecting -> Triple(
                 Color(0xFFD97706),
@@ -438,11 +479,13 @@ private fun ConnectionHeaderCard(
                         Spacer(Modifier.width(4.dp))
                         Text("配对")
                     }
+                } else if (state.connectionState is ConnectionState.Connected) {
+                    TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起" else "管理") }
                 }
             }
 
             // 已配对但未连上时：优先留在重连界面，提供重连、DHCP 搜索、改地址复用原授权，不强迫重新扫码
-            if (host != null) {
+            if (host != null && (expanded || state.connectionState !is ConnectionState.Connected)) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -560,7 +603,7 @@ private fun MicModePane(
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
     ) {
         Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text("模式一 · 手机麦克风（Saydra 听写）", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = Color(0xFF111827))
+            Text("语音听写", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = Color(0xFF111827))
             Text("实时发送 16 kHz 单声道音频给电脑 Saydra 识别上屏，默认不保存录音；此模式仅限前台使用。", fontSize = 12.sp, color = Color(0xFF6B7280))
 
             RefineModePicker(
@@ -585,6 +628,7 @@ private fun MicModePane(
                     val display = when {
                         liveFull.isNotEmpty() -> liveFull
                         state.lastMicResult?.text?.isNotBlank() == true -> state.lastMicResult.text
+                        state.sysMicStreaming -> "可用电脑快捷键并行听写。要在手机上开始录音，请先停止通用麦。"
                         else -> "点击下方「开始录音」后说话，电脑与此处将同步显示字幕。"
                     }
                     Text(
@@ -603,7 +647,7 @@ private fun MicModePane(
                 if (!state.micRecording) {
                     Button(
                         onClick = onStart,
-                        enabled = connected && !state.micStarting && !state.micWaitingResult,
+                        enabled = connected && !state.micStarting && !state.micWaitingResult && !state.sysMicStreaming,
                         modifier = Modifier.weight(1f).height(52.dp),
                         shape = RoundedCornerShape(14.dp)
                     ) {
@@ -644,6 +688,7 @@ private fun SystemMicModePane(
     onStart: () -> Unit,
     onStop: () -> Unit,
     onToggleMute: () -> Unit,
+    onResumeOption: (Boolean) -> Unit,
     onUpdateOptions: (Boolean, Boolean, Boolean, Boolean, Boolean) -> Unit
 ) {
     val connected = state.connectionState is ConnectionState.Connected
@@ -662,10 +707,10 @@ private fun SystemMicModePane(
     ) {
         Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("模式二 · 电脑通用麦克风", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = Color(0xFF111827))
+                Text("通用麦克风", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = Color(0xFF111827))
                 Surface(color = Color(0xFFDCFCE7), shape = RoundedCornerShape(999.dp)) {
                     Text(
-                        text = "只传声音 · 供其他 Windows 程序使用",
+                        text = "Windows",
                         fontSize = 11.sp,
                         color = Color(0xFF166534),
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
@@ -673,7 +718,7 @@ private fun SystemMicModePane(
                 }
             }
             Text(
-                text = "只将手机麦克风连续声音路由到电脑虚拟录音设备，供游戏、Discord、会议和录音软件选用。此模式绝不触发 Saydra 识别、AI 润色、粘贴或聊天发送；支持前台服务锁屏收音，通知栏可随时一键停止。",
+                text = "切页和锁屏时持续供音，可从通知栏停止。按电脑快捷键可同时听写。",
                 fontSize = 12.sp,
                 color = Color(0xFF6B7280)
             )
@@ -705,46 +750,9 @@ private fun SystemMicModePane(
                 label = when {
                     !state.sysMicStreaming -> "电脑通用麦克风（待机 · 电脑端静音）"
                     state.sysMicMuted -> "电脑通用麦克风（已静音发送）"
-                    else -> "电脑通用麦克风（持续供音中）"
+                    else -> "电脑通用麦克风（供音中）"
                 }
             )
-
-            // v0.6.0 音质与硬件降噪/回声消除开关组（推流前可自由切换）
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                FilterChip(
-                    selected = state.sysMicHd48k,
-                    enabled = !state.sysMicStreaming,
-                    onClick = { onUpdateOptions(!state.sysMicHd48k, state.sysMicAdpcm, state.sysMicAec, state.sysMicNs, state.sysMicAgc) },
-                    label = { Text(if (state.sysMicHd48k) "48kHz 高清宽频(20ms)" else "16kHz 标准语音", fontSize = 11.sp) }
-                )
-                FilterChip(
-                    selected = state.sysMicAdpcm,
-                    enabled = !state.sysMicStreaming,
-                    onClick = { onUpdateOptions(state.sysMicHd48k, !state.sysMicAdpcm, state.sysMicAec, state.sysMicNs, state.sysMicAgc) },
-                    label = { Text("ADPCM 抗弱网省流", fontSize = 11.sp) }
-                )
-                FilterChip(
-                    selected = state.sysMicAec,
-                    enabled = !state.sysMicStreaming,
-                    onClick = { onUpdateOptions(state.sysMicHd48k, state.sysMicAdpcm, !state.sysMicAec, state.sysMicNs, state.sysMicAgc) },
-                    label = { Text("回声消除 AEC", fontSize = 11.sp) }
-                )
-                FilterChip(
-                    selected = state.sysMicNs,
-                    enabled = !state.sysMicStreaming,
-                    onClick = { onUpdateOptions(state.sysMicHd48k, state.sysMicAdpcm, state.sysMicAec, !state.sysMicNs, state.sysMicAgc) },
-                    label = { Text("智能降噪 NS", fontSize = 11.sp) }
-                )
-                FilterChip(
-                    selected = state.sysMicAgc,
-                    enabled = !state.sysMicStreaming,
-                    onClick = { onUpdateOptions(state.sysMicHd48k, state.sysMicAdpcm, state.sysMicAec, state.sysMicNs, !state.sysMicAgc) },
-                    label = { Text("自动增益 AGC", fontSize = 11.sp) }
-                )
-            }
 
             if (state.sysMicBanner != null) {
                 Text(state.sysMicBanner, fontSize = 13.sp, color = Color(0xFF1D4ED8))
@@ -788,6 +796,66 @@ private fun SystemMicModePane(
                     }
                 }
             }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("短暂断线后恢复供音", fontWeight = FontWeight.Medium)
+                    Text("仅在前台，30 秒内连回同一台电脑时生效", fontSize = 12.sp, color = Color(0xFF526861))
+                }
+                Switch(checked = state.resumeOnReconnect, onCheckedChange = onResumeOption)
+            }
+            var advanced by rememberSaveable { mutableStateOf(false) }
+            Text("收音场景", fontWeight = FontWeight.SemiBold)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                val current = listOf(state.sysMicHd48k, state.sysMicAdpcm, state.sysMicAec, state.sysMicNs, state.sysMicAgc)
+                for ((title, flags) in micScenes) {
+                    FilterChip(
+                        selected = current == flags, enabled = !state.sysMicStreaming,
+                        onClick = { onUpdateOptions(flags[0], flags[1], flags[2], flags[3], flags[4]) },
+                        label = { Text(title) }
+                    )
+                }
+                TextButton(onClick = { advanced = !advanced }) { Text(if (advanced) "收起参数" else "自定义") }
+            }
+            if (advanced) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    FilterChip(
+                        selected = state.sysMicHd48k,
+                        enabled = !state.sysMicStreaming,
+                        onClick = { onUpdateOptions(!state.sysMicHd48k, state.sysMicAdpcm, state.sysMicAec, state.sysMicNs, state.sysMicAgc) },
+                        label = { Text(if (state.sysMicHd48k) "48kHz 高清宽频(20ms)" else "16kHz 标准语音", fontSize = 11.sp) }
+                    )
+                    FilterChip(
+                        selected = state.sysMicAdpcm,
+                        enabled = !state.sysMicStreaming,
+                        onClick = { onUpdateOptions(state.sysMicHd48k, !state.sysMicAdpcm, state.sysMicAec, state.sysMicNs, state.sysMicAgc) },
+                        label = { Text("ADPCM 抗弱网省流", fontSize = 11.sp) }
+                    )
+                    FilterChip(
+                        selected = state.sysMicAec,
+                        enabled = !state.sysMicStreaming,
+                        onClick = { onUpdateOptions(state.sysMicHd48k, state.sysMicAdpcm, !state.sysMicAec, state.sysMicNs, state.sysMicAgc) },
+                        label = { Text("回声消除 AEC", fontSize = 11.sp) }
+                    )
+                    FilterChip(
+                        selected = state.sysMicNs,
+                        enabled = !state.sysMicStreaming,
+                        onClick = { onUpdateOptions(state.sysMicHd48k, state.sysMicAdpcm, state.sysMicAec, !state.sysMicNs, state.sysMicAgc) },
+                        label = { Text("智能降噪 NS", fontSize = 11.sp) }
+                    )
+                    FilterChip(
+                        selected = state.sysMicAgc,
+                        enabled = !state.sysMicStreaming,
+                        onClick = { onUpdateOptions(state.sysMicHd48k, state.sysMicAdpcm, state.sysMicAec, state.sysMicNs, !state.sysMicAgc) },
+                        label = { Text("自动增益 AGC", fontSize = 11.sp) }
+                    )
+                }
+
+            }
+
         }
     }
 }
@@ -846,8 +914,8 @@ private fun TextModePane(
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
     ) {
         Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("模式三 · 传文字（仅发纯文本，绝不发音频）", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = Color(0xFF111827))
-            Text("使用手机自身听写或键盘编辑文本，点击「发到电脑」后才将纯文字传给 Windows 写入当前输入框，不自动回车。", fontSize = 12.sp, color = Color(0xFF6B7280))
+            Text("AI 对话草稿", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = Color(0xFF111827))
+            Text(if (state.sysMicStreaming) "可以继续编辑和发送文字。使用手机系统听写前，请先停止通用麦。" else "使用手机自身听写或键盘编辑文本，点击「发到电脑」后才将纯文字传给 Windows 写入当前输入框，不自动回车。", fontSize = 12.sp, color = Color(0xFF6B7280))
 
             RefineModePicker(
                 selected = state.textRefineMode,
@@ -897,7 +965,7 @@ private fun TextModePane(
 
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (!state.speechListening) {
-                    FilledTonalButton(onClick = onStartSpeech, enabled = state.speechAvailable, modifier = Modifier.weight(1f)) {
+                    FilledTonalButton(onClick = onStartSpeech, enabled = state.speechAvailable && !state.sysMicStreaming, modifier = Modifier.weight(1f)) {
                         Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("手机语音听写（写入草稿）")
@@ -928,6 +996,8 @@ private fun TextModePane(
                 maxLines = 10,
                 modifier = Modifier.fillMaxWidth()
             )
+
+            DraftTools(state.draftText, !state.textSending && !state.speechListening, onDraftChange)
 
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 listOf("X²", "S²", "²", "³", "-", "±", "√", "=").forEach { sym ->

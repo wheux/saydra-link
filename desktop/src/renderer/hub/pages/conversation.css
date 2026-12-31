@@ -1,0 +1,20 @@
+.conversation {padding: 8px 0 36px; line-height: 1.55}
+.conversation .page-title {font-size:32px;font-weight:650;letter-spacing:-.5px}
+.conversation .page-sub {color:var(--text-3);margin-top:6px}
+.conversation .page-head {align-items:center}
+.cv-columns .cv-row strong {font-size:14px}
+.cv-columns label {display:flex;align-items:center;gap:5px}
+.cv-note {background:var(--fill-thin);color:var(--text-2);padding:12px 16px;border-radius:12px;font-size:13px;margin:16px 0}
+.cv-note.live {background:var(--success-1);color:var(--success)}
+.cv-columns {display:grid;grid-template-columns: repeat(auto-fit,minmax(min(310px,100%),1fr));gap:16px;align-items:start}
+.cv-columns section {border:1px solid var(--border-thick);border-radius:18px;padding:18px;min-width:0;display:grid;gap:14px}
+.cv-columns section:last-child {background:var(--fill-thin)}
+.cv-row {display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:13px}
+.cv-row strong {margin-right:auto;font-size:15px}
+.cv-columns textarea {width:100%;box-sizing:border-box;border:1px solid var(--border-thick);border-radius:12px;background:var(--bg-main);color:var(--text-1);padding:12px;line-height:1.75;resize:vertical;font:inherit;font-size:14px;user-select:text}
+.cv-columns textarea:focus {outline:2px solid var(--accent-2)}
+.cv-part {display:grid;gap:10px;padding-top:12px;border-top:1px solid var(--border-thick)}
+.cv-columns button:not(.btn) {background:var(--fill-action);border:0;color:var(--text-2);font-size:12px;padding:6px 10px;border-radius:10px;cursor:pointer}
+.cv-columns button:not(.btn).chosen {color:var(--text-pivot);background:var(--primary)}
+.cv-columns button:disabled {opacity:.45;cursor:default}
+.cv-columns p,.cv-columns pre {color:var(--text-3);font-size:12px;margin:0;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}

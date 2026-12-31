@@ -369,6 +369,7 @@ export function deduplicateStutter(text: string): string {
   // 2. 连读两遍的 2-4 字口语短语（不含数字与公式运算符）：「要做的要做的」「不要不要」「看一下看一下」
   out = out.replace(/(不要|这个|那个|就是|应该|可以|帮我|看一下|要做的)\s*\1/g, '$1')
   // 3. 明确的代词/虚词单字结巴：「我我觉得」「就就先」「是是那个」「把把」「在在」
+  out = out.replace(/其其他/g, '其他').replace(/(需要|我们|能不能|想要|然后)\1/g, '$1')
   out = out.replace(/(我|就|把|让|给|是)\1(?=[\u4e00-\u9fff])/g, (full, ch, idx, src) => {
     // 保留「是是非非」「的的确确」「现在在」「我我们」仅清理明确口吃
     const next = src.slice(idx + 2, idx + 4)
@@ -385,6 +386,27 @@ export function deduplicateStutter(text: string): string {
 export function applySelfCorrection(text: string): string {
   let out = text
 
+  // 只有明确的同类槽位才替换，保留前面的动作、时间范围以及后面的条件。
+  const cue = String.raw`[，,、 ]+(?:啊|哦|噢|嗯|呃)?(?:不对|说错了|我刚才说错了|改成|算了)[，,、 ]*(?:应该是|还是|是|改成)?\s*`
+  const slots = [
+    String.raw`(?:安装到|保存到|放到|发送到|切换到)?\s*[A-Za-z]\s*盘`,
+    String.raw`[一二三四五六七八九十两\d]{1,3}点(?:半|[一二三四五六七八九十两\d]+分)?`,
+    String.raw`选[项]?\s*[A-D]`,
+    String.raw`(?:周|星期)[一二三四五六日天]`
+  ]
+  for (const slot of slots) {
+    const rule = new RegExp('(' + slot + ')' + cue + '(' + slot + ')', 'gu')
+    for (let pass = 0; pass < 6; pass++) {
+      const next = out.replace(rule, (_, before: string, after: string) => {
+        const verb = before.match(/^(安装到|保存到|放到|发送到|切换到)/)?.[0]
+        return verb && /^[A-Za-z]/.test(after.trim()) ? verb + after.trim() : after.trim()
+      })
+      if (next === out) break
+      out = next
+    }
+  }
+  out = out.replace(/(选项?\s*)[A-D][，, ]+(?:啊|哦)?(?:不对|说错了|改成)[，, ]*(?:应该是|是)?([A-D])(?![A-Za-z0-9])/g, '$1$2')
+
   // 模式 1：题号 / 序数改口：「第三题，哦不对，是第四题」→「第四题」
   out = out.replace(
     /(第[一二三四五六七八九十\d]+[题问步项条个])[，,\s]*(?:哦|噢|嗯|呃)?(?:不对|不是|讲错了|说错了)[，,\s]*(?:应该是|是|改成)?\s*(第[一二三四五六七八九十\d]+[题问步项条个])/g,
@@ -399,12 +421,6 @@ export function applySelfCorrection(text: string): string {
       if (/^[加减乘除到为成选改]/.test(cleanedNext)) return cleanedNext
       return `${op}${cleanedNext}`
     }
-  )
-
-  // 模式 3：盘符/路径/选项动作改口：「把它安装到 C 盘，算了，还是安装到 D 盘」→「把它安装到 D 盘」
-  out = out.replace(
-    /([安装保存放存发切换改选写传到用]{1,3}到?\s*[A-Za-z0-9一二三四五六七八九十\u4e00-\u9fff]{1,8})[，,\s]*(?:算了|不对|不是|哦不对|等一下)[，,\s]*(?:还是|改成|应该是)?\s*([安装保存放存发切换改选写传到用]{1,3}到?\s*[A-Za-z0-9一二三四五六七八九十\u4e00-\u9fff]{1,8})/g,
-    '$2'
   )
 
   // 模式 4：时间/星期改口：「明天，不对，后天」「周三，不对，周四」

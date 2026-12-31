@@ -172,6 +172,11 @@ const api = {
   dimTitleBar: (dim: boolean) => ipcRenderer.send(HUB.dimTitleBar, dim),
   onUpdateChanged: (cb: (s: UpdateState) => void) => on(HUB.updateChanged, cb),
   // LAN & USB 手机互联（v0.6.0 支持多设备并发在线与 USB 有线直连）
+  watchMicStatus: (cb: (s: LanStatus) => void) => {
+    const listener = (_e: Electron.IpcRendererEvent, status: LanStatus) => cb(status)
+    ipcRenderer.on(LAN_IPC.statusChanged, listener)
+    return () => { ipcRenderer.removeListener(LAN_IPC.statusChanged, listener) }
+  },
   lanGetStatus: (): Promise<LanStatus> => ipcRenderer.invoke(LAN_IPC.getStatus),
   onLanStatus: (cb: (s: LanStatus) => void) => on(LAN_IPC.statusChanged, cb),
   lanSetEnabled: (enabled: boolean): Promise<LanStatus> => ipcRenderer.invoke(LAN_IPC.setEnabled, enabled),
@@ -258,6 +263,13 @@ const api = {
   onSpeechConfigChanged: (cb: (cfg: SubjectSpeechConfig) => void) => on(SPEECH_IPC.configChanged, cb),
   speechGetLastResult: (): Promise<SpeechResultSnapshot | null> => ipcRenderer.invoke(SPEECH_IPC.getLastResult),
   onSpeechResultChanged: (cb: (snap: SpeechResultSnapshot | null) => void) => on(SPEECH_IPC.resultChanged, cb),
+  setDraftMode: (enabled: boolean) => ipcRenderer.send(SPEECH_IPC.draftMode, enabled),
+  onDraftPart: (cb: (text: string) => void) => {
+    const listener = (_e: Electron.IpcRendererEvent, text: string) => cb(text)
+    ipcRenderer.on(SPEECH_IPC.draftPart, listener)
+    return () => { ipcRenderer.removeListener(SPEECH_IPC.draftPart, listener) }
+  },
+  composeDraft: (text: string): Promise<string> => ipcRenderer.invoke(SPEECH_IPC.draftCompose, text),
   speechRetransform: (params: {
     rawText: string
     subject?: SubjectMode

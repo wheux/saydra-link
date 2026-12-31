@@ -149,8 +149,9 @@ export function PhoneLinkPanel({
   }
 
   const makePrimary = async (id: string) => {
-    const updated = await window.rea.lanSetPrimaryDevice(id)
-    if (updated) setStatus(updated)
+    setErr('')
+    try { setStatus(await window.rea.lanSetPrimaryDevice(id)) }
+    catch (e) { setErr(e instanceof Error ? e.message : String(e)) }
   }
 
   const refreshUsb = async () => {
@@ -498,7 +499,7 @@ export function PhoneLinkPanel({
       {status && status.devices.length > 0 && (
         <div class="device-list">
           <div class="device-list-title">
-            已授权设备（支持手机 + 平板多设备同时在线协同，剪贴板与文件自动同步，可指定主麦克风）
+            主麦克风 · 手机与平板可同时在线，切换后请在新设备上点「开始供音」
           </div>
           {status.devices.map((d) => (
             <div class="device-row" key={d.id}>
@@ -517,7 +518,7 @@ export function PhoneLinkPanel({
               <div class="phone-actions">
                 {d.connected && !d.isPrimary && (
                   <Button variant="outline" size="sm" onClick={() => void makePrimary(d.id)}>
-                    设为主麦克风
+                    切换到这台设备
                   </Button>
                 )}
                 <Button variant="outline" size="sm" onClick={() => void revoke(d.id)}>

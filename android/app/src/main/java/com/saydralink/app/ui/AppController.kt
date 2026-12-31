@@ -6,6 +6,7 @@ import android.provider.OpenableColumns
 import com.saydralink.app.BuildConfig
 import com.saydralink.app.audio.MicStreamRecorder
 import com.saydralink.app.data.AppMode
+import com.saydralink.app.data.DisconnectCategory
 import com.saydralink.app.data.AppUpdateState
 import com.saydralink.app.data.AudioSessionResult
 import com.saydralink.app.data.ClipboardCacheStats
@@ -87,6 +88,8 @@ data class AppUiState(
     val lastMicResult: AudioSessionResult? = null,
     val micBanner: String? = null,
     // 状态三B：模式二 · 电脑通用麦克风（供游戏 / Discord / 会议软件使用）
+    val resumeOnReconnect: Boolean = false,
+    val awaitingResume: Boolean = false,
     val sysMicStreaming: Boolean = false,
     val sysMicMuted: Boolean = false,
     val sysMicLevel: Float = 0f,
@@ -143,6 +146,22 @@ data class AppUiState(
     // 权限提示
     val micPermissionDeniedHint: String? = null
 ) {
+    fun canResumeMic(id: String, age: Long, foreground: Boolean) =
+        foreground && resumeOnReconnect && age in 0L..30_000L &&
+            authState is PairedAuthState.Authorized && authState.host.deviceId == id &&
+            !micRecording && !micStarting && !sysMicStreaming && !speechListening
+
+    // 现有电脑端收到 mic / text 模式会终止通用麦，供音期间保持音频模式。
+    val pcMode: AppMode
+        get() = if (sysMicStreaming) AppMode.SYSTEM_MIC else mode
+
+    fun selectPage(target: AppMode) = copy(
+        mode = target,
+        micBanner = if (target == AppMode.MIC) null else micBanner,
+        sysMicBanner = if (target == AppMode.SYSTEM_MIC && !sysMicStreaming) null else sysMicBanner,
+        textBanner = if (target == AppMode.TEXT) null else textBanner
+    )
+
     val pairedHost: PairedHost?
         get() = when (authState) {
             is PairedAuthState.Authorized -> authState.host
@@ -258,6 +277,7 @@ class AppController(context: Context) {
                 subjectMode = savedSubject,
                 formulaFormat = savedFormat,
                 subjectDictRules = savedDictRules,
+                resumeOnReconnect = prefs.getBoolean("resume_mic", false),
                 sysMicHd48k = prefs.getBoolean("sys_mic_hd48k", true),
                 sysMicAdpcm = prefs.getBoolean("sys_mic_adpcm", true),
                 sysMicAec = prefs.getBoolean("sys_mic_aec", true),
@@ -292,6 +312,18 @@ class AppController(context: Context) {
         _state.update { it.copy(diagLines = updated) }
     }
 
+    private var resumeTicket: Pair<String, Long>? = null
+        set(value) {
+            field = value
+            _state.update { it.copy(awaitingResume = value != null) }
+        }
+
+    fun setResumeOption(enabled: Boolean) {
+        if (!enabled) resumeTicket = null
+        prefs.edit().putBoolean("resume_mic", enabled).apply()
+        _state.update { it.copy(resumeOnReconnect = enabled) }
+    }
+
     private fun observeLanEvents() {
         scope.launch {
             lan.connectionState.collect { conn ->
@@ -299,6 +331,13 @@ class AppController(context: Context) {
                 if (conn is ConnectionState.Connected) {
                     // 重连成功后自动续传等待中的分享/发送队列
                     autoSendPendingOutgoingTransfers()
+                    val ticket = resumeTicket
+                    resumeTicket = null
+                    val ui = _state.value
+                    if (ticket != null && ui.canResumeMic(ticket.first, android.os.SystemClock.elapsedRealtime() - ticket.second, isAppForegrounded) &&
+                        appContext.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                        startSystemMic(resuming = true)
+                    }
                 }
             }
         }
@@ -367,12 +406,10 @@ class AppController(context: Context) {
         scope.launch {
             lan.audioResults.collect { res ->
                 if (res.purpose == "system_mic") {
-                    _state.update {
-                        it.copy(
-                            sysMicStreaming = false,
-                            sysMicLevel = 0f,
-                            sysMicBanner = "电脑通用麦克风已停止，电脑端已恢复静音"
-                        )
+                    // 上一轮停止的回执可能晚于下一轮开麦，不能覆盖新会话。
+                    if (activeAudioPurpose == "system_mic" && activeAudioSessionId?.toString() == res.sessionId) {
+                        stopAnyAudioCaptureLocally("pc_stopped")
+                        _state.update { it.copy(sysMicBanner = "电脑通用麦克风已停止，已释放本机麦克风") }
                     }
                     return@collect
                 }
@@ -383,7 +420,7 @@ class AppController(context: Context) {
                 }
                 val banner = when (res.status) {
                     "pasted" -> "已写入电脑输入框$refineTag${formatTimings(res)}"
-                    "manual_copy" -> {
+                    "manual_copy" -> if (res.reason == "draft_collected") "已加入电脑 AI 对话草稿" else {
                         val why = when (res.reason) {
                             "no_captured_target" -> "录音开始时未锁定输入框"
                             "unverifiable_target" -> "无法确认仍是原输入框"
@@ -424,7 +461,7 @@ class AppController(context: Context) {
                                     textSending = false,
                                     draftText = fresh.text,
                                     draftMsgId = fresh.msgId,
-                                    textBanner = "文字已发送到电脑当前输入框$suffix"
+                                    textBanner = if (ack.reason == "draft_collected") "已加入电脑 AI 对话草稿" else "文字已发送到电脑当前输入框$suffix"
                                 )
                             }
                         }
@@ -459,8 +496,23 @@ class AppController(context: Context) {
         }
         scope.launch {
             lan.disconnectedEvents.collect { (cat, reason) ->
+                if (cat == DisconnectCategory.REVOKED || cat == DisconnectCategory.CERT_MISMATCH ||
+                    cat == DisconnectCategory.REPLACED_BY_PEER || cat == DisconnectCategory.AUTH_REJECTED_NON_REVOKED ||
+                    cat == DisconnectCategory.CLOSED_BY_SERVER || cat == DisconnectCategory.CLIENT_DISCONNECT) resumeTicket = null
                 if (recorder.isRecording || activeAudioSessionId != null) {
                     val wasSysMic = activeAudioPurpose == "system_mic"
+                    val ui = _state.value
+                    val id = ui.pairedHost?.deviceId
+                    val transient = cat == DisconnectCategory.NETWORK_LOST || cat == DisconnectCategory.TIMEOUT ||
+                        cat == DisconnectCategory.SERVER_UNREACHABLE
+                    if (transient && wasSysMic && ui.sysMicStreaming && ui.resumeOnReconnect && isAppForegrounded && id != null) {
+                        val ticket = id to android.os.SystemClock.elapsedRealtime()
+                        resumeTicket = ticket
+                        scope.launch {
+                            delay(30_000)
+                            if (resumeTicket === ticket) resumeTicket = null
+                        }
+                    }
                     stopAnyAudioCaptureLocally("disconnected")
                     if (wasSysMic) {
                         _state.update {
@@ -570,6 +622,7 @@ class AppController(context: Context) {
 
     fun onAppBackgrounded() {
         isAppForegrounded = false
+        resumeTicket = null
         logDiag("app_background", "mode=${_state.value.mode.wireValue} sysMic=${_state.value.sysMicStreaming}")
         // Saydra 听写模式首版限定前台：退后台自动取消听写并释放麦克风
         if (_state.value.micRecording || _state.value.micStarting) {
@@ -774,29 +827,18 @@ class AppController(context: Context) {
         }
     }
 
-    // ---------- 三模式切换（共用一次配对、切走立即停止采集并清空电脑残余音频、保留草稿、绝不误发） ----------
+    // 切页时结束前台听写，通用麦由用户独立控制。
 
     fun switchMode(target: AppMode) {
         if (_state.value.mode == target) return
         if (_state.value.micRecording || _state.value.micStarting) {
             cancelMicRecording("mode_switch")
         }
-        // 切到「互传」或「剪贴板」页面时允许电脑通用麦克风继续后台供音；切往其他语音/文字模式时才停通用麦
-        if (_state.value.sysMicStreaming && target != AppMode.TRANSFER && target != AppMode.CLIPBOARD) {
-            stopSystemMic("mode_switch")
-        }
         if (_state.value.speechListening) {
             stopSystemSpeech()
         }
-        lan.sendModeState(target)
-        _state.update {
-            it.copy(
-                mode = target,
-                micBanner = if (target == AppMode.MIC) null else it.micBanner,
-                sysMicBanner = if (target == AppMode.SYSTEM_MIC) null else it.sysMicBanner,
-                textBanner = if (target == AppMode.TEXT) null else it.textBanner
-            )
-        }
+        _state.update { it.selectPage(target) }
+        lan.sendModeState(_state.value.pcMode)
     }
 
     fun onMicPermissionDenied(permanent: Boolean) {
@@ -832,6 +874,7 @@ class AppController(context: Context) {
     }
 
     fun startMicRecording(triggerId: String? = null) {
+        resumeTicket = null
         val isRemote = !triggerId.isNullOrBlank()
         // 手动点击按钮仅限「听写」页；电脑快捷键远程触发在「通用麦待机」或「传文字」等非推流页面也可直接响应，无需手工切模式
         if (!isRemote && _state.value.mode != AppMode.MIC) {
@@ -1039,8 +1082,10 @@ class AppController(context: Context) {
         }
     }
 
-    fun startSystemMic() {
-        if (_state.value.mode != AppMode.SYSTEM_MIC) return
+    fun startSystemMic(resuming: Boolean = false) {
+        resumeTicket = null
+        if (!resuming && _state.value.mode != AppMode.SYSTEM_MIC) return
+        if (_state.value.micRecording || _state.value.micStarting || _state.value.speechListening) return
         if (_state.value.sysMicStreaming) return
         if (!lan.isConnected()) {
             _state.update { it.copy(sysMicBanner = "尚未连接到电脑，请先等待重连") }
@@ -1072,6 +1117,7 @@ class AppController(context: Context) {
             return
         }
 
+        if (resuming) lan.sendModeState(AppMode.SYSTEM_MIC)
         val pcName = _state.value.pairedHost?.pcName ?: "Windows 电脑"
         SystemMicForegroundService.start(appContext, pcName)
 
@@ -1106,6 +1152,7 @@ class AppController(context: Context) {
         )
         if (!started) {
             lan.sendAudioCancel(sid, "mic_open_failed")
+            lan.sendModeState(_state.value.mode)
             SystemMicForegroundService.stop(appContext)
             activeAudioSessionId = null
             activeAudioPurpose = null
@@ -1122,6 +1169,7 @@ class AppController(context: Context) {
     }
 
     fun stopSystemMic(reason: String = "user_stop") {
+        resumeTicket = null
         if (activeAudioPurpose != "system_mic" && !_state.value.sysMicStreaming) return
         val sid = if (activeAudioPurpose == "system_mic") activeAudioSessionId else null
         if (activeAudioPurpose == "system_mic") {
@@ -1145,6 +1193,7 @@ class AppController(context: Context) {
                 sysMicBanner = "已停止电脑通用麦克风并释放手机麦克风（电脑端已清空残余音频恢复静音）"
             )
         }
+        lan.sendModeState(_state.value.pcMode)
         checkDeferredUpdateInstall()
     }
 
@@ -1168,6 +1217,7 @@ class AppController(context: Context) {
                 sysMicLevel = 0f
             )
         }
+        lan.sendModeState(_state.value.pcMode)
         logDiag("capture_stopped", "reason=$reason")
         checkDeferredUpdateInstall()
     }
@@ -1192,7 +1242,8 @@ class AppController(context: Context) {
     }
 
     fun startSystemSpeech() {
-        if (_state.value.mode != AppMode.TEXT) return
+        resumeTicket = null
+        if (_state.value.mode != AppMode.TEXT || _state.value.sysMicStreaming) return
         clearMicPermissionHint()
         _state.update { it.copy(speechListening = true, speechPartial = "", textBanner = "正在启动手机系统听写…") }
         speech.start(

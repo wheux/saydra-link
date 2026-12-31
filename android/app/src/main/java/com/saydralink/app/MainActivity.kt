@@ -14,9 +14,8 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.ui.graphics.Color
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -192,7 +191,13 @@ class MainActivity : ComponentActivity() {
         handleIncomingShareIntent(intent)
 
         setContent {
-            val scheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()
+            val scheme = lightColorScheme(
+                primary = Color(0xFF175C50), onPrimary = Color.White,
+                primaryContainer = Color(0xFFD5F3E9), onPrimaryContainer = Color(0xFF0E433A),
+                secondaryContainer = Color(0xFFDFF2EB), onSecondaryContainer = Color(0xFF12493E),
+                background = Color(0xFFF3F6F5), surface = Color.White,
+                onSurface = Color(0xFF182826), outline = Color(0xFF889C96)
+            )
             MaterialTheme(colorScheme = scheme) {
                 val state by controller.state.collectAsState()
                 MainScreen(
@@ -206,6 +211,7 @@ class MainActivity : ComponentActivity() {
                     onRequestSysMicStart = { ensureMicPermissionThen { ensureNotificationThenStartSysMic() } },
                     onStopSysMic = { controller.stopSystemMic("user_stop") },
                     onToggleSysMicMute = { controller.toggleSystemMicMute() },
+                    onResumeOption = controller::setResumeOption,
                     onUpdateSysMicOptions = { hd48k, adpcm, aec, ns, agc ->
                         controller.setSysMicOptions(hd48k, adpcm, aec, ns, agc)
                     },
