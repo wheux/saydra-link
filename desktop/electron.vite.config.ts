@@ -10,6 +10,7 @@ export default defineConfig({
     build: {
       externalizeDeps: true,
       rollupOptions: {
+        input: { index: resolve('src/preload/index.ts'), study: resolve('src/preload/study.ts') },
         // CJS preload keeps the renderer sandbox on
         output: { format: 'cjs', entryFileNames: '[name].cjs' }
       }
@@ -25,6 +26,7 @@ export default defineConfig({
       rollupOptions: {
         input: {
           'floating-bar': resolve('src/renderer/floating-bar.html'),
+          study: resolve('src/renderer/study.html'),
           hub: resolve('src/renderer/hub.html'),
           'answer-card': resolve('src/renderer/answer-card.html')
         }

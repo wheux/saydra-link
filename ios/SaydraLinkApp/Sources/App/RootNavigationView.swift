@@ -3,33 +3,33 @@ import Foundation
 import SwiftUI
 
 public enum WorkspaceTab: String, CaseIterable, Identifiable {
-    case capture = "拍题"
-    case aiDraft = "AI 草稿"
+    case dictation = "听写"
+    case study = "英语"
     case systemMic = "通用麦"
 
     public var id: String { rawValue }
 
     public var accessibilityKey: String {
         switch self {
-        case .capture: return "capture"
-        case .aiDraft: return "ai_draft"
+        case .dictation: return "dictation"
+        case .study: return "study"
         case .systemMic: return "system_mic"
         }
     }
 
     public var iconName: String {
         switch self {
-        case .capture:
-            return "doc.viewfinder"
-        case .aiDraft:
-            return "sparkles.rectangle.stack"
+        case .dictation:
+            return "text.bubble"
+        case .study:
+            return "headphones"
         case .systemMic:
             return "mic.badge.waveform"
         }
     }
 }
 
-/// App 级根对象：独立持有音频仲裁器、通用麦、连接、拍题草稿、AI 草稿、配对凭据和脱敏诊断。
+/// App 级根对象：独立持有音频仲裁器、通用麦、连接、配对凭据和脱敏诊断。
 /// - 严禁由任何子视图持有或随页面切换销毁。
 @MainActor
 public final class AppEnvironment: ObservableObject {
@@ -38,10 +38,10 @@ public final class AppEnvironment: ObservableObject {
     public let audioArbiter: AudioCaptureArbiter
     public let lanManager: LanConnectionManager
     public let micController: SystemMicController
-    public let captureStore: QuestionCaptureStore
-    public let draftStore: DraftWorkspaceStore
 
-    @Published public var selectedTab: WorkspaceTab = .capture
+
+
+    @Published public var selectedTab: WorkspaceTab = .dictation
     @Published public var showSettingsSheet: Bool = false
 
     public init(autoConnectOnLaunch: Bool = true) {
@@ -50,16 +50,16 @@ public final class AppEnvironment: ObservableObject {
         let arbiter = AudioCaptureArbiter()
         let lan = LanConnectionManager(keychain: kc, diagnostics: diag)
         let mic = SystemMicController(lanManager: lan, diagnostics: diag, arbiter: arbiter)
-        let capture = QuestionCaptureStore()
-        let draft = DraftWorkspaceStore()
+
+
 
         self.diagnostics = diag
         self.keychain = kc
         self.audioArbiter = arbiter
         self.lanManager = lan
         self.micController = mic
-        self.captureStore = capture
-        self.draftStore = draft
+
+
 
         // 若本地已有已配对电脑，启动后尝试后台静默建立加密连接（不主动弹窗索要局域网权限，除非已保存目标电脑）
         if autoConnectOnLaunch, lan.activeHost != nil {
@@ -271,47 +271,23 @@ public struct RootNavigationView: View {
         }
     }
 
-    /// 三个工作区并存保活，仅控制透明度与命中测试，同时传入 `isActiveTab` 便于非活动页释放 PencilKit 焦点（A2）。
-    private var keptAliveWorkspacesStack: some View {
-        ZStack {
-            CaptureWorkspaceView(
-                store: env.captureStore,
-                lanManager: env.lanManager,
-                micController: env.micController,
-                audioArbiter: env.audioArbiter,
-                isActiveTab: env.selectedTab == .capture
-            )
-            .opacity(env.selectedTab == .capture ? 1 : 0)
-            .allowsHitTesting(env.selectedTab == .capture)
-            .accessibilityHidden(env.selectedTab != .capture)
-
-            AIDraftWorkspaceView(
-                store: env.draftStore,
-                lanManager: env.lanManager,
-                micController: env.micController,
-                audioArbiter: env.audioArbiter,
-                isActiveTab: env.selectedTab == .aiDraft
-            )
-            .opacity(env.selectedTab == .aiDraft ? 1 : 0)
-            .allowsHitTesting(env.selectedTab == .aiDraft)
-            .accessibilityHidden(env.selectedTab != .aiDraft)
-
+    @ViewBuilder private var keptAliveWorkspacesStack: some View {
+        switch env.selectedTab {
+        case .dictation: VoiceStudyView(mic: env.micController, lan: env.lanManager, study: false)
+        case .study: VoiceStudyView(mic: env.micController, lan: env.lanManager, study: true)
+        case .systemMic:
             SystemMicWorkspaceView(
                 lanManager: env.lanManager,
                 micController: env.micController,
                 onOpenPairingSettings: { env.showSettingsSheet = true }
             )
-            .opacity(env.selectedTab == .systemMic ? 1 : 0)
-            .allowsHitTesting(env.selectedTab == .systemMic)
-            .accessibilityHidden(env.selectedTab != .systemMic)
         }
     }
-
     private var keyboardShortcutsHiddenGroup: some View {
         Group {
-            Button("") { env.selectTab(.capture) }
+            Button("") { env.selectTab(.dictation) }
                 .keyboardShortcut("1", modifiers: [.command])
-            Button("") { env.selectTab(.aiDraft) }
+            Button("") { env.selectTab(.study) }
                 .keyboardShortcut("2", modifiers: [.command])
             Button("") { env.selectTab(.systemMic) }
                 .keyboardShortcut("3", modifiers: [.command])

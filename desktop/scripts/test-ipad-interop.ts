@@ -151,6 +151,7 @@ async function main() {
   let lastOcrDelivery = ''
   let textDeliveries = 0
 
+  const controls: string[] = []
   const server = new LanBridgeServer({
     dataDir,
     preferredPort: 0,
@@ -167,6 +168,7 @@ async function main() {
         refineReady: true,
         ocrReady: true
       }),
+      onVoiceControl(action) { controls.push(action); return "" },
       onAudioStart: async () => ({ ok: true }),
       onAudioPcm: (_sid, purpose, samples, rms, sampleRate) => {
         if (purpose === 'system_mic') {
@@ -345,6 +347,23 @@ async function main() {
     )
     await waitWsJson(ipadWs, (m) => m.type === 'audio.ack' && m.sessionId === ipadLiveSid)
 
+
+    const token=randomUUID()
+    async function command(ws:WebSocket,action:string,id=randomUUID(),session=ipadLiveSid){
+      const ack=waitWsJson(ws,m=>m.type==='voice.ack' && m.id===id)
+      ws.send(JSON.stringify({type:'voice.control',action,id,session,token}))
+      return (await ack).error
+    }
+    assert.ok(await command(androidWs,'begin'))
+    assert.ok(await command(ipadWs,'begin',randomUUID(),randomUUID()))
+    assert.ok(await command(ipadWs,'override'))
+    assert.equal(await command(ipadWs,'begin',token),'')
+    assert.equal(await command(ipadWs,'begin',token),'')
+    assert.equal(await command(ipadWs,'repeat'),'')
+    assert.equal(await command(ipadWs,'finish'),'')
+    assert.deepEqual(controls,['begin','repeat','finish'])
+    assert.equal(server.isPhoneRecording,true)
+    console.log('[PASS] paired voice controls, session ownership, replay suppression and active mic')
     const tone1920 = Buffer.alloc(1920)
     for (let i = 0; i < 960; i++) {
       const v = Math.round(Math.sin((2 * Math.PI * 440 * i) / 48000) * 14000)

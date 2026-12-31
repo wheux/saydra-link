@@ -54,7 +54,7 @@ with open(plist_path, "rb") as f:
 expected = {
     "CFBundleIdentifier": "com.saydralink.ipad",
     "CFBundleShortVersionString": "0.7.0",
-    "CFBundleVersion": "11",
+    "CFBundleVersion": "12",
     "CFBundleDisplayName": "Saydra Link",
 }
 for k, v in expected.items():
@@ -65,9 +65,7 @@ for k, v in expected.items():
 required_non_empty = [
     "NSCameraUsageDescription",
     "NSMicrophoneUsageDescription",
-    "NSSpeechRecognitionUsageDescription",
     "NSLocalNetworkUsageDescription",
-    "NSPhotoLibraryAddUsageDescription",
 ]
 for k in required_non_empty:
     if not info.get(k):

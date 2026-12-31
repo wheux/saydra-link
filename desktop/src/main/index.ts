@@ -13,7 +13,7 @@ import {
   shell,
   systemPreferences,
   Tray,
-  type BrowserWindow
+  BrowserWindow
 } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { cpSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
@@ -395,6 +395,7 @@ function deliverDraftPart(raw: string): boolean {
 
 // 通用麦与听写并行分流（Tee）状态：仅在用户主动按下听写快捷键期间短暂挂载，松开即摘除，绝不中断通用麦音频流
 interface ParallelSystemMicTap {
+  remoteToken?: string
   sessionId: string
   mode: DictationMode
   startedAt: number
@@ -3356,6 +3357,7 @@ function refreshTray(): void {
   tray.setToolTip(`Saydra Link：手机麦克风与语音输入（快捷键 ${key}）`)
   tray.setContextMenu(
     Menu.buildFromTemplate([
+      { label: '英语精听', click: openStudy },
       { label: '打开 Saydra Link 主页', click: () => openHub('home') },
       { label: '拍题 / 截图识公式', click: () => openHub('ocr') },
       { label: '万能剪贴板', click: () => openHub('clipboard') },
@@ -3372,6 +3374,25 @@ function refreshTray(): void {
   )
 }
 
+
+let studyWindow: BrowserWindow | null = null
+function openStudy(): void {
+  if (studyWindow && !studyWindow.isDestroyed()) { studyWindow.show(); studyWindow.focus(); return }
+  const win = new BrowserWindow({width:900,height:670,minWidth:550,minHeight:510,
+    webPreferences:{preload:join(import.meta.dirname,'../preload/study.cjs'),sandbox:true,nodeIntegration:false,contextIsolation:true,backgroundThrottling:false}})
+  studyWindow = win
+  win.on('closed',()=>{ if (studyWindow === win) studyWindow = null })
+  win.webContents.setWindowOpenHandler(()=>({action:'deny'}))
+  win.webContents.on('will-navigate',e=>e.preventDefault())
+  if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL) void win.loadURL(process.env.ELECTRON_RENDERER_URL+'/study.html')
+  else void win.loadFile(join(import.meta.dirname,'../renderer/study.html'))
+}
+function controlStudy(action:string): string {
+  const win = studyWindow
+  if (!win || win.isDestroyed() || win.webContents.isLoading()) return '先在电脑托盘打开英语精听并选择材料'
+  win.webContents.send('study:action',action)
+  return ''
+}
 function createTray(): void {
   // macOS: a black glyph the menu bar tints for light and dark (the @2x file is picked up too).
   const file = isMac ? 'trayTemplate.png' : 'tray.png'
@@ -3560,6 +3581,35 @@ function startLanBridge(): void {
         }
       },
       getVirtualMicState: () => ({ ...virtualMicState }),
+
+      onVoiceControl: (action, session, token) => {
+        if (!['begin','finish','cancel'].includes(action)) return controlStudy(action)
+        if (session !== activeSystemMicSessionId || !virtualMicState.streaming) return '供音会话已结束'
+        if (action === 'begin') {
+          if (parallelTap?.remoteToken === token) return ''
+          if (keys.phase !== 'idle' || localRecordingLifecycle !== 'idle' || parallelTap) return '电脑正在听写或处理，请稍候'
+          if (!startParallelSystemMicDictation('dictate')) return lastShortcutFailure || '电脑端无法开始听写'
+          const current = parallelTap as ParallelSystemMicTap | null
+          if (!current) return '未开始听写'
+          current.remoteToken = token
+          const tapId = current.sessionId
+          const timer = setTimeout(() => {
+            if (parallelTap?.remoteToken === token && parallelTap.sessionId === tapId) cancelParallelSystemMicDictation('iPad 听写超过 5 分钟，已取消')
+          }, 300_000)
+          timer.unref()
+          return ''
+        }
+        if (parallelTap?.remoteToken !== token) return '听写已结束或不属于本次请求'
+        if (action === 'cancel') cancelParallelSystemMicDictation()
+        else {
+          localRecordingLifecycle = 'recognizing'
+          void stopParallelSystemMicDictation().catch(() => {
+            localRecordingLifecycle = 'idle'
+            showAlert({id:'ipad-dictation',title:'听写处理失败',autoHideMs:3000})
+          })
+        }
+        return ''
+      },
       onAudioStart: async (msg, purpose) => {
         // ---------- 分支 A：电脑通用麦克风（供游戏 / Discord / 会议 / 录音软件使用，绝不触发 Saydra 识别或粘贴） ----------
         if (purpose === 'system_mic') {

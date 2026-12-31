@@ -73,6 +73,7 @@ export interface LanServerCallbacks {
     ocrReady?: boolean
   }
   getVirtualMicState?: () => VirtualMicState
+  onVoiceControl?: (action: string, session: string, token: string) => string
   onAudioStart: (
     session: AudioStartMsg,
     purpose: AudioPurpose,
@@ -1431,6 +1432,7 @@ export class LanBridgeServer {
 
   // ---------- 控制与文本消息处理 ----------
 
+  private readonly voiceRequests = new WeakMap<WebSocket, Map<string,string>>()
   private async handleControlMessage(ws: WebSocket, device: StoredPairedDevice, text: string): Promise<void> {
     let msg: ClientControlMsg
     try {
@@ -1444,6 +1446,25 @@ export class LanBridgeServer {
         this.sendJson(ws, { type: 'pong', ts: msg.ts ?? Date.now() })
         return
 
+
+      case 'voice.control': {
+        if (this.clients.get(device.id)?.ws !== ws || typeof msg.id !== 'string' || !/^[a-f0-9-]{36}$/i.test(msg.id)) return
+        const seen = this.voiceRequests.get(ws) ?? new Map<string,string>()
+        this.voiceRequests.set(ws, seen)
+        let error = seen.get(msg.id)
+        if (error === undefined) {
+          const study = ['play','previous','next','repeat','slower','faster','reveal'].includes(msg.action)
+          const allowed = study ? this.primaryDeviceId === device.id :
+            ['begin','finish','cancel'].includes(msg.action) && this.audioSessions.currentPurpose === 'system_mic' &&
+            this.audioSessions.currentDeviceId === device.id && this.audioSessions.currentSessionId === msg.session &&
+            typeof msg.token === 'string' && /^[a-f0-9-]{36}$/i.test(msg.token)
+          error = allowed ? (this.opts.callbacks.onVoiceControl?.(msg.action,msg.session,msg.token) ?? '请升级电脑端') : '请检查电脑主设备和当前供音会话'
+          if (seen.size >= 128) seen.delete(seen.keys().next().value!)
+          seen.set(msg.id,error)
+        }
+        this.sendJson(ws,{ type:'voice.ack',id:msg.id,error })
+        return
+      }
       case 'mode.state':
         if (msg.mode === 'mic' || msg.mode === 'system_mic' || msg.mode === 'text' || msg.mode === 'transfer') {
           if (this.audioSessions.isRecording && this.audioSessions.currentDeviceId === device.id) {

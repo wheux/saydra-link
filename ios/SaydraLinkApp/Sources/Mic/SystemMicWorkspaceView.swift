@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// 全局常驻通用麦状态横幅：
-/// - 只要通用麦正在握手或向电脑供音，在「拍题」「AI 草稿」「通用麦」「设置」任意页面顶部始终可见；
+/// - 只要通用麦正在握手或向电脑供音，在「听写」「英语」「通用麦」「设置」任意页面顶部始终可见；
 /// - 提供实时电平指示、一键「静音 / 取消静音」和「停止」，切换工作区绝不中断供音。
 public struct GlobalMicBannerView: View {
     @ObservedObject var micController: SystemMicController
@@ -39,7 +39,7 @@ public struct GlobalMicBannerView: View {
                     .frame(width: 10, height: 10)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(isMuted ? "已静音 · \(pcName)（持续发送静音零帧）" : "正在向「\(pcName)」供音")
+                    Text(micController.dictationOnly ? "听写中 · 请在听写页结束或取消" : isMuted ? "已静音 · \(pcName)（持续发送静音零帧）" : "正在向「\(pcName)」供音")
                         .font(.subheadline.weight(.semibold))
                     Text("48 kHz · 20 ms · \(micController.currentInputRouteName)")
                         .font(.caption2)
@@ -72,7 +72,7 @@ public struct GlobalMicBannerView: View {
                 Button(role: .destructive) {
                     micController.stopSystemMicByUser()
                 } label: {
-                    Label("停止", systemImage: "stop.fill")
+                    Label(micController.dictationOnly ? "结束听写" : "停止", systemImage: "stop.fill")
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
@@ -131,7 +131,7 @@ public struct SystemMicWorkspaceView: View {
 
             switch lanManager.phase {
             case .unpaired:
-                Text("尚未配对 Windows 电脑。本地「拍题」和「AI 草稿」无需配对即可使用；如需把 iPad 当作电脑备用麦克风，请先扫码配对。")
+                Text("尚未配对 Windows 电脑。如需把 iPad 当作电脑备用麦克风，请先扫码配对。")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                 Button("前往扫码或手动配对", action: onOpenPairingSettings)
@@ -268,7 +268,7 @@ public struct SystemMicWorkspaceView: View {
                     Button(role: .destructive) {
                         micController.stopSystemMicByUser()
                     } label: {
-                        Label("停止供音", systemImage: "stop.circle.fill")
+                        Label(micController.dictationOnly ? "结束听写并输入" : "停止供音", systemImage: "stop.circle.fill")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)

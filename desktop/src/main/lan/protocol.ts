@@ -122,7 +122,9 @@ export interface OcrRecognizeMsg {
   customPromptHint?: string
 }
 
+export interface VoiceControl { type: 'voice.control'; id: string; action: string; session: string; token: string }
 export type ClientControlMsg =
+  | VoiceControl
   | AudioStartMsg
   | AudioEndMsg
   | AudioCancelMsg
