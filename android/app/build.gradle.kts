@@ -1,4 +1,3 @@
-import java.io.File
 import java.util.Properties
 
 plugins {
@@ -26,13 +25,13 @@ android {
         versionName = "0.6.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         val hasCustomReleaseKey = keystorePropsFile.exists() && !keystoreProps.getProperty("storeFile").isNullOrBlank()
-        buildConfigField("boolean", "IS_LEGACY_COMPAT_SIGNING", (!hasCustomReleaseKey).toString())
+        buildConfigField("boolean", "IS_LEGACY_COMPAT_SIGNING", (!hasCustomReleaseKey || keystoreProps.getProperty("legacy") == "true").toString())
     }
 
     signingConfigs {
         if (keystorePropsFile.exists() && !keystoreProps.getProperty("storeFile").isNullOrBlank()) {
             create("releaseCustom") {
-                storeFile = File(keystoreProps.getProperty("storeFile"))
+                storeFile = rootProject.file(keystoreProps.getProperty("storeFile"))
                 storePassword = keystoreProps.getProperty("storePassword")
                 keyAlias = keystoreProps.getProperty("keyAlias")
                 keyPassword = keystoreProps.getProperty("keyPassword")

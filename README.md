@@ -6,6 +6,18 @@
 
 ---
 
+## PR #1 复核后修改
+
+| 改动位置 | 修改内容 | 验收方法 |
+| --- | --- | --- |
+| [听写清理](desktop/src/shared/speech-engine.ts)、[百炼断句](desktop/src/main/asr/bailian.ts)、[听写输出](desktop/src/main/index.ts) | 开启口语清理后，千问实时字幕与听写结果会过滤连续语气词和明确标出的呼吸声。中文分段遇到「然后」「所以」等衔接词时按需补逗号。清理后为空则结束听写。 | 关闭 AI 润色，口述「嗯，呃，先看题目，嗯，然后算一下」。对比实时字幕、最终输入和原始转写。 |
+| [OCR 目标校验](desktop/src/main/focus-guard.ts) | 识别前记录输入框，返回时复核窗口和控件。目标变化或无法确认时提示手动粘贴。 | 识别过程中切换同一窗口的两个文本框，第二个文本框应保持空白。 |
+| [多设备传输](desktop/src/main/lan/server.ts) | 每台设备独立跟踪文件和图片，失败时仅重试原接收设备。 | 同时发送给手机和平板，中断平板传输，手机仍应显示完成。 |
+| [持续集成](.github/workflows/ci.yml) | 运行 20 套桌面自动测试和 Android 单测、Debug 编译。 | 依赖录音和外部服务的 test:pipeline 需要单独验证。 |
+| [发布流程](.github/workflows/release.yml) | 标签必须匹配两端版本。从 main 手动运行默认只构建，勾选 publish 才发布。 | 检查下载链接中的版本标签与 APK 的 SHA-256。 |
+
+正式发版需配置四个 Secrets — `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`。旧版兼容模式仅适用于原签名使用标准 Android Debug 别名和密码的情况。选择 `allow_legacy_debug_compat` 时，另需提供原始签名文件的 Secret `ANDROID_LEGACY_KEYSTORE_BASE64` 和旧版 APK 签名证书的变量 `ANDROID_LEGACY_CERT_SHA256`。证书指纹不匹配将中止构建。
+
 ## v0.6.0 全新升级亮点
 
 1. **多设备同时在线协同（手机当麦 + 平板当学习副屏，彻底根治 `4001` 互踢死循环）**

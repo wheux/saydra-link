@@ -71,6 +71,7 @@ import {
   type VirtualMicState
 } from '../shared/lan-types'
 import { MODEL_HOTWORD_CAPABILITIES, selectDynamicHotwords } from '../shared/hotwords'
+import { cleanOralFillers } from '../shared/speech-engine'
 import type { FormulaOutputFormat, SubjectDictRule, SubjectMode, VoiceCommandAction } from '../shared/speech-engine'
 import type { SpeechResultSnapshot, SubjectSpeechConfig, UniversalClipboardConfig } from '../shared/v050-types'
 import { verifyTargetFocus } from './focus-guard'
@@ -436,6 +437,13 @@ async function readClipboardImageDataUrl(): Promise<string | null> {
 }
 
 async function executeStemOcr(req: OcrStemRequest, fromRemotePhone = false): Promise<OcrStemResult> {
+  // PR #1 · OCR 必须在识别前锁定目标，云端返回后再核对同一控件。
+  const delivery = req.delivery ?? 'clipboard'
+  if (delivery === 'paste' && !fromRemotePhone) {
+    getHub()?.hide()
+    await new Promise((resolve) => setTimeout(resolve, 120))
+  }
+  const capturedTarget = delivery === 'paste' ? await focusInfo(PASTE_CHECK_CHARS) : null
   let imageDataUrl = req.imageDataUrl ?? ''
   if (!imageDataUrl && req.fromClipboard) {
     const clipImg = await readClipboardImageDataUrl()
@@ -496,14 +504,9 @@ async function executeStemOcr(req: OcrStemRequest, fromRemotePhone = false): Pro
     return ocrRes
   }
 
-  const delivery = req.delivery ?? 'clipboard'
   if (delivery === 'paste') {
-    if (!fromRemotePhone) {
-      getHub()?.hide()
-      await new Promise((r) => setTimeout(r, 120))
-    }
     const currentFocus = await focusInfo(PASTE_CHECK_CHARS)
-    const guard = verifyTargetFocus('text', null, currentFocus)
+    const guard = verifyTargetFocus('ocr', capturedTarget, currentFocus)
     if (!guard.allowed) {
       universalClipboard?.suppressText(ocrRes.text)
       clipboard.writeText(ocrRes.text)
@@ -875,6 +878,11 @@ async function finishPhoneDictationAudio(
         refined: false,
         timings: { firstCaptionMs, stopToFinalMs: Date.now() - stopAt }
       }
+    }
+
+    if (!out.text.trim()) {
+      setView({ kind: 'idle' })
+      return { type: 'audio.result', sessionId: sid, status: 'empty', reason: 'no_speech' }
     }
 
     // 粘贴前严格校验焦点：焦点切换或目标不可编辑时绝不执行 Ctrl+V，改为展示全文与手动复制
@@ -1301,7 +1309,8 @@ async function refineDictation(
     overrideProcessMode
   })
   publishSpeechSnapshot(res.snapshot)
-  const finalOut = applyHeardAs(res.snapshot.finalText || raw)
+  // 空结果代表过滤掉的气口或无声段，不能再用未整理的原文覆盖。
+  const finalOut = applyHeardAs(res.snapshot.finalText)
   const out: Output = {
     text: finalOut,
     prompt: raw,
@@ -1501,6 +1510,10 @@ async function processRecording(job: Job): Promise<string | null> {
         return null
       }
       out = dictRes.out
+      if (!out.text.trim()) {
+        setView({ kind: 'idle' })
+        return null
+      }
       pendingConfirm = dictRes.snapshot.pendingConfirm
     }
     const refineMs = performance.now() - t
@@ -1807,10 +1820,17 @@ function startAudioStream(onPartial?: (settled: string, tail: string) => void, e
     const model = getBailianModel()
     const showPreview = getLivePreview()
     const rules = getDb().replacements()
-    const clean = (text: string) => applyReplacements(text, rules)
+    const speech = getSubjectSpeechConfig()
+    const clean = (text: string) => {
+      const replaced = applyReplacements(text, rules)
+      return speech.enableOralCleanup && speech.processMode !== 'raw'
+        ? cleanOralFillers(replaced, speech.personalStyle)
+        : replaced
+    }
     const t0 = Date.now()
     bailianStream = createBailianStream({
       apiKey: key,
+      formatPauses: speech.enableAutoFormat && speech.processMode !== 'raw' && speech.personalStyle !== 'raw_spoken',
       model,
       vocabularyId: getCachedBailianVocabularyId(key, model),
       corpusTerms: isQwenRealtimeModel(model) ? bailianCorpusTermsForCurrentSubject() : undefined,

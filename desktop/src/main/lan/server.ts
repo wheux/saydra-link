@@ -514,18 +514,17 @@ export class LanBridgeServer {
     if (!targets.length) {
       throw new Error('当前没有已连接的已配对手机/平板，请先保持设备在线')
     }
-    const primary = targets[0]
-    const label = targets.length > 1 ? `${primary.device.name} 等 ${targets.length} 台设备` : primary.device.name
-    const item = this.transfers.createPcClipboardImageItem({
-      pngBuffer,
-      previewDataUrl,
-      deviceId: primary.device.id,
-      deviceName: label
+    // PR #1 · 每台设备使用独立任务 ID，保留原单条 IPC 返回值。
+    const items = targets.map(({ device, ws }) => {
+      const item = this.transfers.createPcClipboardImageItem({
+        pngBuffer, previewDataUrl,
+        deviceId: device.id,
+        deviceName: device.name
+      })
+      this.pushTransferOfferToWs(ws, item)
+      return item
     })
-    for (const s of targets) {
-      this.pushTransferOfferToWs(s.ws, item)
-    }
-    return item
+    return items[0]
   }
 
   /**
@@ -541,35 +540,30 @@ export class LanBridgeServer {
     if (!targets.length) {
       throw new Error('当前没有已连接的已配对手机/平板，请先保持设备在线')
     }
-    const primary = targets[0]
-    const label = targets.length > 1 ? `${primary.device.name} 等 ${targets.length} 台设备` : primary.device.name
-    const item = this.transfers.createPcFileItem({
-      filePath,
-      previewDataUrl,
-      deviceId: primary.device.id,
-      deviceName: label,
-      source
+    // PR #1 · 每台设备使用独立任务 ID，保留原单条 IPC 返回值。
+    const items = targets.map(({ device, ws }) => {
+      const item = this.transfers.createPcFileItem({
+        filePath, previewDataUrl, source,
+        deviceId: device.id,
+        deviceName: device.name
+      })
+      this.pushTransferOfferToWs(ws, item)
+      return item
     })
-    for (const s of targets) {
-      this.pushTransferOfferToWs(s.ws, item)
-    }
-    return item
+    return items[0]
   }
 
   /**
    * 重试一条电脑 → 手机的发送任务。
    */
   retryTransferItem(id: string): TransferItem {
-    const targets = this.targetSessionsForTransfer()
-    if (!targets.length) {
-      throw new Error('当前没有已连接的已配对手机/平板，请先保持设备在线')
-    }
-    const primary = targets[0]
-    const item = this.transfers.prepareRetryPcItem(id, primary.device.id, primary.device.name)
+    const previous = this.transfers.getItem(id)
+    if (!previous?.deviceId) throw new Error('缺少原接收设备，请重新选择设备发送')
+    const [target] = this.targetSessionsForTransfer(previous.deviceId)
+    if (!target) throw new Error('原接收设备未连接，请在该设备上线后重试')
+    const item = this.transfers.prepareRetryPcItem(id, target.device.id, target.device.name)
     if (!item) throw new Error('找不到对应的电脑端发送任务')
-    for (const s of targets) {
-      this.pushTransferOfferToWs(s.ws, item)
-    }
+    this.pushTransferOfferToWs(target.ws, item)
     return item
   }
 
@@ -1148,6 +1142,9 @@ export class LanBridgeServer {
       if (!id || id.includes('/') || id.includes('\\')) {
         return writeJson(res, 400, { error: '无效的文件标识' })
       }
+      if (this.transfers.getItem(id)?.deviceId !== device.id) {
+        return writeJson(res, 404, { error: '未找到该设备的文件' })
+      }
       const found = await this.transfers.resolveDownloadableItem(id)
       if (!found) {
         return writeJson(res, 404, { error: '文件不存在或已失效' })
@@ -1455,7 +1452,7 @@ export class LanBridgeServer {
         return
 
       case 'transfer.progress':
-        this.onTransferProgress(msg)
+        this.onTransferProgress(device.id, msg)
         return
 
       case 'dict.sync':
@@ -1738,9 +1735,10 @@ export class LanBridgeServer {
     this.sendJson(ws, { type: 'transfer.ack', id: item.id, status: 'done', duplicate })
   }
 
-  private onTransferProgress(msg: TransferProgressMsg): void {
+  private onTransferProgress(deviceId: string, msg: TransferProgressMsg): void {
     const id = String(msg.id ?? '').trim()
-    if (!id) return
+    const item = this.transfers.getItem(id)
+    if (!item || item.deviceId !== deviceId || item.direction !== 'pc_to_phone' || item.kind === 'text') return
     this.transfers.updateProgress(
       id,
       {

@@ -60,6 +60,11 @@ jobs:
           npm run test:scene
           npm run test:services
           npm run test:live
+          npm run test:asr
+          npm run test:ask
+          npm run test:learn
+          npm run test:diag
+          npm run test:mac-keys
 
   android-verify:
     name: Android Unit Tests & Debug APK Build

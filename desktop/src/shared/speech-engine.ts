@@ -337,17 +337,25 @@ export function detectVoiceCommand(raw: string): VoiceCommandAction | null {
  */
 export function cleanOralFillers(text: string, style: PersonalStyle = 'natural'): string {
   if (style === 'raw_spoken') return text
-  let out = text
-  // 句首/逗号后的语气填充词（注意保留独立词义）
-  out = out.replace(/(^|[，,。！？!?\n]\s*)(?:嗯+|呃+|额+|啊+|那个|就是说|然后呢)[，,\s]*/g, '$1')
-  // 句中独立停顿填充词（带逗号或前后停顿）
-  out = out.replace(/[，,]\s*(?:嗯+|呃+|额+|就是|那个|就是说|然后呢|对吧)\s*(?=[，,])/g, '')
+  // PR #1 · 连续犹豫音和 ASR 明确标注的气口。保留「额外」「那个点」等实词。
+  let out = text.replace(/(?:【(?:呼吸声|吸气声|喘气声)】|\[(?:呼吸声|吸气声|喘气声|breath(?:ing)?|inhale)\])/gi, '')
+  if (/^嗯+[。！!]?$/u.test(out.trim())) return out
+  // 只在停顿处去除语气词，保留术语「嗯哼」「呃逆」「啊哈」。
+  out = out.replace(/(?:[嗯呃]+)(?![哼逆])(?=[，,。！？!?、…\s]|$)/gu, '')
+  out = out.replace(/(^|[，,。！？!?、…\n \t])(?:[嗯呃](?![哼逆])|[啊额](?=[，,。！？!?、…\s]|$)|(?:那个|就是说|然后呢)(?=[，,、…\s]))/gu, '$1')
+  out = out.replace(/([，,])\s*(?:就是|那个|就是说|然后呢|对吧)\s*(?=[，,])/g, '')
+  if (out !== text) {
+    out = out.replace(/^[。…，,、 \t]+/u, '')
+      .replace(/[，,、… \t]+(?=[。！？，,!?])/gu, '')
+      .replace(/([。！？!?])[。，,、… \t]+/gu, '$1')
+      .replace(/[,，、… \t]+$/u, '')
+  }
   out = out.replace(/我想那个[，,\s]*(?:就是)?/g, '我想')
   out = out.replace(/就是我想(?:那个)?[，,\s]*(?:就是)?/g, '我想')
-  out = out.replace(/([想问看说做写改把])\s*那个[，,\s]*(?:就是)?/g, '$1')
+  out = out.replace(/([想问看说做写改把])\s*那个[，,\s]+(?:就是)?/g, '$1')
   out = out.replace(/^[，,、\s]+/, '')
   out = out.replace(/[，,]{2,}/g, '，')
-  return out
+  return out.trim()
 }
 
 /**

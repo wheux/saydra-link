@@ -400,6 +400,20 @@ async function runAllTests(): Promise<void> {
   console.log('  ✓ VAD 静音过滤与单字母/单数字/单符号防误杀通过')
 
   // 5. 无网络 / 未配置 AI 时三链路自动回退本地规则（绝不抛出异常或丢字）
+  // PR #1 · 模拟手机和本机听写，关闭云端润色时仍执行本地整理。
+  const local = { ...DEFAULT_SUBJECT_SPEECH_CONFIG, processMode: 'local_rules' as const }
+  for (const source of ['phone_mic', 'local_mic'] as const) {
+    const input = { source, config: local, userHotwords: [], focusContext: null, overrideTargets: [] }
+    const rawTranscript = '嗯，呃，先看题目，嗯，[呼吸声]然后算一下。'
+    const cleaned = await runSubjectSpeechPipeline({ ...input, rawTranscript })
+    assert.equal(cleaned.snapshot.finalText, '先看题目，然后算一下。')
+    const verbatim = await runSubjectSpeechPipeline({ ...input, rawTranscript, overrideProcessMode: 'raw' })
+    assert.equal(verbatim.snapshot.finalText, rawTranscript)
+    const silence = await runSubjectSpeechPipeline({ ...input, rawTranscript: '[呼吸声]呃，嗯，' })
+    assert.equal(silence.snapshot.finalText, '')
+    const meaning = await runSubjectSpeechPipeline({ ...input, rawTranscript: '额外条件是看那个点，不能改成负数。' })
+    assert.equal(meaning.snapshot.finalText, '额外条件是看那个点，不能改成负数。')
+  }
   const offlineRes = await runSubjectSpeechPipeline({
     source: 'local_mic',
     rawTranscript: 'X的平方加二X加一',

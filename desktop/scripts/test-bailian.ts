@@ -70,6 +70,11 @@ void (async () => {
 
   // --- sentence joining ---
   check(
+    'keep Chinese pause at a new clause without splitting formulas',
+    joinBailianSentences(['先看题目', '然后算一下'], true) === '先看题目，然后算一下' &&
+      joinBailianSentences(['负三', '次方'], true) === '负三次方'
+  )
+  check(
     'joinBailianSentences keeps Chinese punctuation and spaces adjacent English',
     joinBailianSentences(['今天下午4点开会。', '  ', 'We use Claude', 'Code daily.']) === '今天下午4点开会。We use Claude Code daily.'
   )

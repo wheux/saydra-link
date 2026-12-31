@@ -3,6 +3,7 @@
 import { randomUUID } from 'node:crypto'
 import { selectDynamicHotwords } from '../shared/hotwords'
 import {
+  cleanOralFillers,
   transformSpeechText,
   type FormulaOutputFormat,
   type SpeechProcessMode,
@@ -52,6 +53,10 @@ export async function runSubjectSpeechPipeline(input: SpeechPipelineRunInput): P
   const format = input.overrideFormat ?? cfg.formulaFormat
   const processMode = input.overrideProcessMode ?? cfg.processMode
   const pipelineMode = cfg.pipelineMode
+  const cleanOutput = (text: string) =>
+    cfg.enableOralCleanup && processMode !== 'raw' && input.source !== 'phone_text'
+      ? cleanOralFillers(text, cfg.personalStyle)
+      : text
 
   // 1. 若有原始 PCM，先做 20ms 能量 VAD + 短符号保护检查（纯静音直接返回空，绝不调大模型）
   let peakAmp = 1
@@ -128,7 +133,7 @@ export async function runSubjectSpeechPipeline(input: SpeechPipelineRunInput): P
         enableVoiceCommands: cfg.enableVoiceCommands,
         customRules: cfg.subjectDictRules
       })
-      const finalDirect = directRes.text.trim()
+      const finalDirect = cleanOutput(directRes.text.trim())
       return {
         snapshot: {
           id: randomUUID(),
@@ -213,7 +218,7 @@ export async function runSubjectSpeechPipeline(input: SpeechPipelineRunInput): P
   }
 
   // 模式 A 或「原始识别 / 仅本地规则」：不调用大模型
-  if (pipelineMode === 'local_only' || processMode === 'raw' || processMode === 'local_rules') {
+  if (!localRes.localConvertedText.trim() || pipelineMode === 'local_only' || processMode === 'raw' || processMode === 'local_rules') {
     const finalLocal = processMode === 'raw' ? input.rawTranscript : localRes.localConvertedText
     return {
       snapshot: {
@@ -285,7 +290,7 @@ export async function runSubjectSpeechPipeline(input: SpeechPipelineRunInput): P
       timeoutMs: cfg.aiTimeoutMs || 15_000,
       signal: input.signal
     })
-    const cleanedAi = postProcessModelOutput(aiReply.text)
+    const cleanedAi = cleanOutput(postProcessModelOutput(aiReply.text))
     const finalOut = cleanedAi || localRes.localConvertedText
     return {
       snapshot: {

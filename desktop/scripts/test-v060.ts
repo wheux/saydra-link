@@ -28,6 +28,7 @@ import {
   normalizeImageDataUrl,
   recognizeStemImage
 } from '../src/main/ocr-stem'
+import { verifyTargetFocus } from '../src/main/focus-guard'
 import { PcmJitterBuffer } from '../src/shared/jitter-buffer'
 
 function httpsJson(
@@ -254,8 +255,23 @@ async function run(): Promise<void> {
     const sampleDropFile = join(dataDir, '习题集.pdf')
     writeFileSync(sampleDropFile, '%PDF-1.4 mock stem problems')
     const droppedItem = server.sendTransferFileToPhone(sampleDropFile, undefined, 'drag_drop')
-    const offerPhone = await connPhone.waitMsg((m) => m.type === 'transfer.item' && m.item?.id === droppedItem.id)
-    const offerTablet = await connTablet.waitMsg((m) => m.type === 'transfer.item' && m.item?.id === droppedItem.id)
+    const offerPhone = await connPhone.waitMsg((m) => m.type === 'transfer.item' && m.item?.source === 'drag_drop')
+    const offerTablet = await connTablet.waitMsg((m) => m.type === 'transfer.item' && m.item?.source === 'drag_drop')
+    assert.notEqual(offerPhone.item.id, offerTablet.item.id)
+    assert.ok([offerPhone.item.id, offerTablet.item.id].includes(droppedItem.id))
+    assert.equal(server.getTransferItem(offerTablet.item.id)?.deviceId, pairTablet.json.deviceId)
+    connPhone.ws.send(JSON.stringify({
+      type: 'transfer.progress', id: offerPhone.item.id, status: 'done', transferredBytes: 27, totalBytes: 27
+    }))
+    for (let i = 0; i < 50 && server.getTransferItem(offerPhone.item.id)?.status !== 'done'; i++) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    assert.equal(server.getTransferItem(offerPhone.item.id)?.status, 'done')
+    assert.equal(server.getTransferItem(offerTablet.item.id)?.status, 'pending')
+    const field = { pid: 1, hwnd: 2, type: 'Edit', cls: 'Edit', runtimeId: 'field-a' }
+    assert.equal(verifyTargetFocus('ocr', field, field).allowed, true)
+    assert.equal(verifyTargetFocus('ocr', null, field).allowed, false)
+    assert.equal(verifyTargetFocus('ocr', field, { ...field, runtimeId: 'field-b' }).allowed, false)
     assert.equal(offerPhone.item.source, 'drag_drop')
     assert.equal(offerTablet.item.fileName, '习题集.pdf')
 

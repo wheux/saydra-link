@@ -1,5 +1,5 @@
 // 粘贴前目标焦点校验器（严格白名单）：
-// 无法确认当前焦点仍是录音开始时锁定的同一个可编辑输入框时，一律拦截自动粘贴，改为展示结果供手动复制。
+// 无法确认当前焦点仍是开始时锁定的同一个可编辑输入框时，一律拦截自动粘贴，改为展示结果供手动复制。
 import { winNotText } from './paste-check'
 import type { FocusInfo } from './platform/helper'
 
@@ -18,8 +18,8 @@ export interface FocusVerifyOptions {
 /**
  * 校验当前前台焦点是否允许自动执行 Ctrl+V 粘贴。
  *
- * - audio 模式（手机麦克风）：
- *   1. 录音开始时必须成功捕获到可编辑目标输入框（captured 不能为 null / 密码框 / 非文本控件），否则禁止自动粘贴。
+ * - 录音和 OCR 模式（手机麦克风）：
+ *   1. 开始时必须成功捕获到可编辑目标输入框（captured 不能为 null / 密码框 / 非文本控件），否则禁止自动粘贴。
  *   2. 结束时当前焦点必须有效且可编辑。
  *   3. 必须能确认仍是“同一个进程 + 同一个窗口 + 同一个输入框控件”：
  *      - pid 必须同时存在且相等；
@@ -31,27 +31,27 @@ export interface FocusVerifyOptions {
  *   以用户点击「发到电脑」瞬间的当前前台焦点为准，当前焦点有效且可编辑即允许粘贴。
  */
 export function verifyTargetFocus(
-  kind: 'audio' | 'text',
+  kind: 'audio' | 'ocr' | 'text',
   captured: FocusInfo | null,
   current: FocusInfo | null,
   opts: FocusVerifyOptions = {}
 ): FocusVerifyResult {
   const isNotText = opts.notText ?? winNotText
 
-  // 1. audio 模式必须先确认录音开始时已锁定了有效的目标输入框
-  if (kind === 'audio') {
+  // 1. 录音和 OCR 模式必须先确认开始时已锁定了有效的目标输入框
+  if (kind !== 'text') {
     if (!captured) {
       return {
         allowed: false,
         reason: 'no_captured_target',
-        detail: '录音开始时未捕获到目标输入框，已取消自动粘贴，请手动复制'
+        detail: '开始时未捕获到目标输入框，已取消自动粘贴，请手动复制'
       }
     }
     if (captured.password || isNotText(captured)) {
       return {
         allowed: false,
         reason: 'no_captured_target',
-        detail: `录音开始时的焦点不可编辑（${captured.type ?? '?'}/${captured.cls ?? '?'}），已取消自动粘贴`
+        detail: `开始时的焦点不可编辑（${captured.type ?? '?'}/${captured.cls ?? '?'}），已取消自动粘贴`
       }
     }
   }
@@ -60,7 +60,7 @@ export function verifyTargetFocus(
   if (!current) {
     return {
       allowed: false,
-      reason: kind === 'audio' ? 'focus_changed' : 'no_focus',
+      reason: kind !== 'text' ? 'focus_changed' : 'no_focus',
       detail: '当前未聚焦到可输入窗口（或焦点位于 Saydra Link 自身），请手动复制'
     }
   }
@@ -81,8 +81,8 @@ export function verifyTargetFocus(
     }
   }
 
-  // 3. audio 模式严格核验“仍是原输入框”
-  if (kind === 'audio' && captured) {
+  // 3. 录音和 OCR 模式严格核验“仍是原输入框”
+  if (kind !== 'text' && captured) {
     if (captured.pid === undefined || current.pid === undefined) {
       return {
         allowed: false,
@@ -148,7 +148,7 @@ export function verifyTargetFocus(
     return {
       allowed: false,
       reason: 'unverifiable_target',
-      detail: '无法确认当前焦点与录音开始时为同一输入框，已转手动复制'
+      detail: '无法确认当前焦点与开始时为同一输入框，已转手动复制'
     }
   }
 

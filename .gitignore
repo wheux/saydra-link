@@ -18,6 +18,9 @@ android/build/
 android/app/build/
 android/local.properties
 android/keystore.properties
+*.jks
+*.keystore
+*.p12
 android/*.iml
 android/.cxx/
 
