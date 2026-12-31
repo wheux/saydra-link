@@ -118,6 +118,7 @@ import {
   getShowIdleBar,
   getPasteMissedAlert,
   getLivePreview,
+  getTransferReceiveDir,
   getVmicMuted,
   getVmicSinkDeviceId,
   getVmicSinkLabel,
@@ -130,6 +131,7 @@ import {
   setLanBindAddress,
   setLanEnabled,
   setLastRunVersion,
+  setTransferReceiveDir,
   setVmicMuted,
   setVmicSink,
   getRefineNotes,
@@ -1659,9 +1661,38 @@ function wireIpc(): void {
     return { ok: true, message: '已在文件夹中定位' }
   })
   ipcMain.handle(TRANSFER_IPC.openReceiveDir, async () => {
-    const dir = lanServer?.getTransferReceiveDir() ?? defaultTransferReceiveDir()
+    const dir = lanServer?.getTransferReceiveDir() ?? (getTransferReceiveDir() || defaultTransferReceiveDir())
     await mkdir(dir, { recursive: true })
     await shell.openPath(dir)
+  })
+  ipcMain.handle(TRANSFER_IPC.chooseReceiveDir, async () => {
+    if (!lanServer) return { ok: false, message: '局域网服务尚未初始化' }
+    const win = getHub()
+    const currentDir = lanServer.getTransferReceiveDir()
+    const opts = {
+      title: '选择手机传文件的保存文件夹',
+      defaultPath: currentDir,
+      properties: ['openDirectory' as const, 'createDirectory' as const]
+    }
+    const res = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts)
+    if (res.canceled || !res.filePaths[0]) return { ok: true, canceled: true, state: lanServer.getTransferState() }
+    const picked = res.filePaths[0]
+    try {
+      const state = lanServer.setTransferReceiveDir(picked)
+      setTransferReceiveDir(state.receiveDir)
+      notifyHub('transfer')
+      return { ok: true, canceled: false, state }
+    } catch (err) {
+      return { ok: false, message: err instanceof Error ? err.message : '设置保存目录失败' }
+    }
+  })
+  ipcMain.handle(TRANSFER_IPC.resetReceiveDir, () => {
+    if (!lanServer) return null
+    const defDir = defaultTransferReceiveDir()
+    const state = lanServer.setTransferReceiveDir(defDir)
+    setTransferReceiveDir('')
+    notifyHub('transfer')
+    return state
   })
   ipcMain.handle(TRANSFER_IPC.readImagePreview, async (_e, id: string) => {
     const item = lanServer?.getTransferItem(id)
@@ -2171,9 +2202,12 @@ function startLanBridge(): void {
       }
     : undefined
 
+  const defaultRecvDir = defaultTransferReceiveDir()
+  const savedRecvDir = getTransferReceiveDir()
   lanServer = new LanBridgeServer({
     dataDir: app.getPath('userData'),
-    transferReceiveDir: defaultTransferReceiveDir(),
+    transferReceiveDir: savedRecvDir || defaultRecvDir,
+    defaultTransferReceiveDir: defaultRecvDir,
     clipboardSyncEnabled: getClipboardSyncEnabled(),
     host: getLanBindAddress() || undefined,
     codec,

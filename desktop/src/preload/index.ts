@@ -157,6 +157,9 @@ const api = {
   transferOpenFile: (id: string): Promise<Result> => ipcRenderer.invoke(TRANSFER_IPC.openFile, id),
   transferRevealFile: (id: string): Promise<Result> => ipcRenderer.invoke(TRANSFER_IPC.revealFile, id),
   transferOpenReceiveDir: (): Promise<void> => ipcRenderer.invoke(TRANSFER_IPC.openReceiveDir),
+  transferChooseReceiveDir: (): Promise<{ ok: boolean; canceled?: boolean; message?: string; state?: TransferState }> =>
+    ipcRenderer.invoke(TRANSFER_IPC.chooseReceiveDir),
+  transferResetReceiveDir: (): Promise<TransferState | null> => ipcRenderer.invoke(TRANSFER_IPC.resetReceiveDir),
   transferReadImagePreview: (id: string): Promise<string | null> =>
     ipcRenderer.invoke(TRANSFER_IPC.readImagePreview, id)
 }

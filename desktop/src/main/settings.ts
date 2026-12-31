@@ -73,6 +73,7 @@ interface Schema {
   vmicSinkLabel: string // 选定虚拟播放端名称
   vmicMuted: boolean // 电脑通用麦克风电脑端快速静音开关
   clipboardSyncEnabled: boolean // 电脑剪贴板 → 手机同步开关（开启后自动同步新复制的文字和截图）
+  transferReceiveDir: string // 自定义手机传文件保存目录（留空使用默认 下载\SaydraLink）
   lastRunVersion: string // a different version on start means it was just updated
   mutedByApp: boolean // we muted the speakers; undo it after a crash
 }
@@ -120,6 +121,7 @@ const createStore = () => {
       vmicSinkLabel: '',
       vmicMuted: false,
       clipboardSyncEnabled: false,
+      transferReceiveDir: '',
       lastRunVersion: '',
       mutedByApp: false
     }
@@ -304,6 +306,8 @@ export const setVmicSink = (deviceId: string, label: string): void => {
 export const setVmicMuted = (muted: boolean): void => store().set('vmicMuted', muted)
 export const getClipboardSyncEnabled = (): boolean => store().get('clipboardSyncEnabled')
 export const setClipboardSyncEnabled = (on: boolean): void => store().set('clipboardSyncEnabled', Boolean(on))
+export const getTransferReceiveDir = (): string => store().get('transferReceiveDir').trim()
+export const setTransferReceiveDir = (dir: string): void => store().set('transferReceiveDir', dir.trim())
 export const getLastRunVersion = (): string => store().get('lastRunVersion')
 export const setLastRunVersion = (v: string) => store().set('lastRunVersion', v)
 export const getMutedByApp = (): boolean => store().get('mutedByApp')

@@ -741,8 +741,31 @@ async function run() {
     )
     assert.equal(upZip.status, 200)
     assert.ok(readFileSync(join(recvDir, 'archive.zip')).equals(zipBytes))
+
+    // 17.3 切换自定义接收保存目录后，新上传文件必须落盘到新目录，原目录文件不受影响
+    const customRecvDir = join(dataDir, 'custom-received-folder')
+    const switchedState = server.setTransferReceiveDir(customRecvDir)
+    assert.equal(switchedState.receiveDir, customRecvDir)
+    const customBytes = Buffer.from('custom-dir-pdf-payload', 'utf8')
+    const upCustom = await httpsRaw(
+      'POST',
+      '/api/v1/transfer/upload',
+      {
+        Authorization: `Bearer ${dev2Token}`,
+        'X-Device-Id': dev2Id,
+        'X-Transfer-Id': randomUUID(),
+        'X-File-Name': encodeURIComponent('custom-saved.pdf'),
+        'X-Mime-Type': 'application/pdf',
+        'X-File-Size': customBytes.length,
+        'X-Transfer-Kind': 'file',
+        'Content-Length': customBytes.length
+      },
+      customBytes
+    )
+    assert.equal(upCustom.status, 200)
+    assert.ok(readFileSync(join(customRecvDir, 'custom-saved.pdf')).equals(customBytes))
     wsT.close()
-    console.log('[17] PDF/ZIP 双向流式互传、同名文件不覆盖与失败重试校验全部通过')
+    console.log('[17] PDF/ZIP 双向流式互传、同名文件不覆盖、自定义保存目录与失败重试校验全部通过')
     }
 
     console.log('ALL LAN & FOCUS & LOCAL-ASR & TRANSFER TESTS PASSED')
