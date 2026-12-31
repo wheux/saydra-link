@@ -6,6 +6,9 @@ struct VoiceStudyView: View {
     let study: Bool
     @AppStorage("study.daily") private var daily = false
 
+    @AppStorage("study.single") private var single = true
+    private var prefix: String { daily && single ? "single." : "" }
+
     var body: some View {
         ScrollView {
             VStack(spacing: 18) {
@@ -20,7 +23,11 @@ struct VoiceStudyView: View {
                             Text("每日英语").tag(true)
                         }.pickerStyle(.segmented)
                         if daily {
-                            Text("请先在电脑托盘允许每日英语遥控，再将听力播放器切到前台。")
+                            Text("在电脑托盘选择前台或后台遥控，并在下方选中电脑正在使用的模式。").font(.footnote)
+                            Picker("当前页面", selection: $single) {
+                                Text("单句精听").tag(true)
+                                Text("阅读").tag(false)
+                            }.pickerStyle(.segmented)
                         } else {
                             Text("在电脑托盘打开英语精听，选择音频和字幕。")
                             remote("重听本句", "repeat")
@@ -28,7 +35,13 @@ struct VoiceStudyView: View {
                         remote("播放 / 暂停", "play")
                         HStack { remote("上一句", "previous"); remote("下一句", "next") }
                         HStack { remote("减速", "slower"); remote("加速", "faster") }
-                        remote("显示 / 隐藏原文", "reveal")
+                        VStack(spacing: 8) {
+                            HStack { remote("全隐藏", prefix + "none"); remote("双语", prefix + "both") }
+                            HStack { remote("只看原文", prefix + "original"); remote("只看译文", prefix + "translated") }
+                            if daily {
+                                HStack { remote("切换原文", "reveal"); remote("切换译文", "translation") }
+                            }
+                        }
                         HStack { remote("退 5 秒", "back"); remote("进 5 秒", "forward") }
                         if !daily {
                             HStack { remote("收藏", "star"); remote("复习", "review") }
