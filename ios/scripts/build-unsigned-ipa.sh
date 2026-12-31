@@ -54,7 +54,7 @@ with open(plist_path, "rb") as f:
 expected = {
     "CFBundleIdentifier": "com.saydralink.ipad",
     "CFBundleShortVersionString": "0.7.0",
-    "CFBundleVersion": "12",
+    "CFBundleVersion": "13",
     "CFBundleDisplayName": "Saydra Link",
 }
 for k, v in expected.items():
