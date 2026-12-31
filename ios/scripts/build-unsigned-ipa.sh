@@ -44,6 +44,42 @@ if [[ ! -d "${APP_PATH}" ]]; then
   exit 1
 fi
 
+echo "[3.5/4] 校验产物 Info.plist 版本、Bundle ID 与全部隐私权限声明完整性..."
+python3 - "${APP_PATH}/Info.plist" <<'PY'
+import plistlib, sys
+plist_path = sys.argv[1]
+with open(plist_path, "rb") as f:
+    info = plistlib.load(f)
+
+expected = {
+    "CFBundleIdentifier": "com.saydralink.ipad",
+    "CFBundleShortVersionString": "0.7.0",
+    "CFBundleVersion": "11",
+    "CFBundleDisplayName": "Saydra Link",
+}
+for k, v in expected.items():
+    actual = info.get(k)
+    if actual != v:
+        sys.exit(f"Info.plist 校验失败: {k} 期望 {v!r}，实际 {actual!r}")
+
+required_non_empty = [
+    "NSCameraUsageDescription",
+    "NSMicrophoneUsageDescription",
+    "NSSpeechRecognitionUsageDescription",
+    "NSLocalNetworkUsageDescription",
+    "NSPhotoLibraryAddUsageDescription",
+]
+for k in required_non_empty:
+    if not info.get(k):
+        sys.exit(f"Info.plist 缺少必需隐私权限键: {k}")
+
+bg_modes = info.get("UIBackgroundModes") or []
+if "audio" not in bg_modes:
+    sys.exit(f"Info.plist UIBackgroundModes 缺少 audio: {bg_modes!r}")
+
+print("Info.plist 完整性校验通过:", {k: info.get(k) for k in expected})
+PY
+
 echo "[4/4] 封装标准 IPA 安装包..."
 PAYLOAD_DIR="${BUILD_DIR}/ipa_stage/Payload"
 mkdir -p "${PAYLOAD_DIR}"
