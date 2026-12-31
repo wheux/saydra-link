@@ -61,7 +61,10 @@ final class SaydraLinkAppTests: XCTestCase {
     }
 
     private func makeSampleImage(size: CGSize = CGSize(width: 400, height: 300), color: UIColor = .red) -> UIImage {
-        let renderer = UIGraphicsImageRenderer(size: size)
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
         return renderer.image { ctx in
             UIColor.white.setFill()
             ctx.fill(CGRect(origin: .zero, size: size))
@@ -467,12 +470,15 @@ final class SaydraLinkAppTests: XCTestCase {
         XCTAssertEqual(rotatedCrop.width, 0.40, accuracy: 0.001)
         XCTAssertEqual(rotatedCrop.height, 0.30, accuracy: 0.001)
 
-        // 旋转后笔迹起点 (50, 40) 在 400x200 -> 200x400 下应映射到 (200 - 40, 50) = (160, 50)
+        // 旋转后笔迹起点 (50, 40) -> (160, 50)，终点 (150, 40) -> (160, 150)（PencilKit 通过 stroke.transform 表达几何变换）
         let rotatedDrawingData = try XCTUnwrap(store.activePage?.pencilDrawingData)
         let rotatedDrawing = try PKDrawing(data: rotatedDrawingData)
-        let firstPoint = try XCTUnwrap(rotatedDrawing.strokes.first?.path.first?.location)
+        let rotatedStroke = try XCTUnwrap(rotatedDrawing.strokes.first)
+        let firstPoint = try XCTUnwrap(rotatedStroke.path.first?.location.applying(rotatedStroke.transform))
         XCTAssertEqual(firstPoint.x, 160, accuracy: 1.5)
         XCTAssertEqual(firstPoint.y, 50, accuracy: 1.5)
+        XCTAssertEqual(rotatedDrawing.bounds.midX, 160, accuracy: 3.0)
+        XCTAssertEqual(rotatedDrawing.bounds.midY, 100, accuracy: 3.0)
 
         // 再旋转 3 次回到 360°，裁剪框与笔迹起点精确还原
         store.rotateActivePageClockwise()
@@ -486,7 +492,8 @@ final class SaydraLinkAppTests: XCTestCase {
         XCTAssertEqual(finalCrop.height, initialCrop.height, accuracy: 0.001)
 
         let finalDrawing = try PKDrawing(data: try XCTUnwrap(store.activePage?.pencilDrawingData))
-        let restoredStart = try XCTUnwrap(finalDrawing.strokes.first?.path.first?.location)
+        let finalStroke = try XCTUnwrap(finalDrawing.strokes.first)
+        let restoredStart = try XCTUnwrap(finalStroke.path.first?.location.applying(finalStroke.transform))
         XCTAssertEqual(restoredStart.x, 50, accuracy: 1.5)
         XCTAssertEqual(restoredStart.y, 40, accuracy: 1.5)
     }
