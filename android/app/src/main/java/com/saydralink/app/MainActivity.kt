@@ -133,8 +133,18 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         controller = AppController(this)
-        controller.onRemoteStartRequested = {
-            ensureMicPermissionThen { controller.startMicRecording() }
+        controller.onRemoteStartRequested = { triggerId ->
+            val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                controller.startMicRecording(triggerId)
+            } else {
+                controller.rejectRemoteStart(
+                    triggerId,
+                    "permission_denied",
+                    "手机尚未授予 Saydra Link 麦克风权限，请在手机屏幕允许麦克风授权后再试"
+                )
+                ensureMicPermissionThen { controller.startMicRecording(null) }
+            }
         }
         controller.onRequestInstallApk = { apkFile ->
             installApkWithPermissionCheck(apkFile)

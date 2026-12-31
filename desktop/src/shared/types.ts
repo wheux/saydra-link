@@ -82,10 +82,34 @@ export interface VoiceStats {
 // bailian: Alibaba Cloud Bailian (DashScope) real-time streaming ASR over WebSocket
 // siliconflow: the same SenseVoice in 硅基流动's cloud, so the local model stays unloaded
 export type AsrEngine = 'local' | 'bailian' | 'siliconflow' | 'groq'
-export type BailianAsrModel = 'fun-asr-realtime' | 'paraformer-realtime-v2'
+export type BailianAsrModel = 'qwen3-asr-flash-realtime' | 'fun-asr-realtime' | 'paraformer-realtime-v2'
+export type BailianAsrProtocol = 'qwen-realtime' | 'dashscope-inference'
 export type PcmSource = 'tap' | 'decoded'
 export type RefineProvider = 'groq' | 'custom'
 export type KeySource = 'settings' | 'env' | 'none'
+
+export interface BailianModelMeta {
+  id: BailianAsrModel
+  label: string
+  protocol: BailianAsrProtocol
+  supportsRealtime: boolean
+  supportsMixedZhEn: boolean
+  supportsPunctuation: boolean
+  hotwordMethod: 'corpus_context' | 'dashscope_vocabulary'
+  hotwordDesc: string
+  description: string
+  recommended?: boolean
+}
+
+export interface AsrUsageStats {
+  totalSessions: number
+  totalAudioMs: number
+  lastConnectMs: number | null
+  lastRecognizeMs: number | null
+  lastModel: string
+  lastError: string | null
+  updatedAt: number
+}
 
 // One saved OpenAI-compatible refine service (plaintext key never leaves main).
 export interface CustomServicePublic {
@@ -115,6 +139,7 @@ export interface PublicSettings {
   bailianKeySource: KeySource
   bailianReusesCustomKey: boolean
   bailianModel: BailianAsrModel
+  bailianFallbackModel: BailianAsrModel | 'local' | ''
   hasSiliconflowKey: boolean
   siliconflowKeySource: KeySource
   refineProvider: RefineProvider
@@ -154,6 +179,7 @@ export interface SettingsInput {
   asrEngine?: AsrEngine
   bailianKey?: string // '' clears the saved key
   bailianModel?: BailianAsrModel
+  bailianFallbackModel?: BailianAsrModel | 'local' | ''
   siliconflowKey?: string // '' clears the saved key
   refineProvider?: RefineProvider
   activeRefineId?: string
@@ -199,6 +225,9 @@ export interface TestResult {
   ok: boolean
   message: string
   models?: string[]
+  connectMs?: number
+  recognizeMs?: number
+  transcript?: string
 }
 
 // 「试一下」 sample: filler, a self-correction and no punctuation, like real speech.
@@ -249,6 +278,10 @@ export const IPC = {
   testConnection: 'settings:test',
   testCustom: 'settings:test-custom',
   testBailian: 'settings:test-bailian',
+  testBailianRecognize: 'settings:test-bailian-recognize',
+  listBailianModels: 'settings:list-bailian-models',
+  getAsrUsageStats: 'settings:get-asr-usage',
+  resetAsrUsageStats: 'settings:reset-asr-usage',
   testSiliconflow: 'settings:test-siliconflow',
   tryRefine: 'settings:try-refine',
   openExternal: 'app:open-external'

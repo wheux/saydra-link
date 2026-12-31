@@ -1,12 +1,31 @@
-# Saydra Link (`v0.5.0`)
+# Saydra Link (`v0.5.1`)
 
 **Saydra Link** 是基于开源语音输入法 [PPory/saydra](https://github.com/PPory/saydra)（MIT License，基准版本 `v0.2.20` / commit `8f40677c22`）制作的独立改版，并配套原生 Android 客户端（Kotlin + Jetpack Compose）。
 
-核心目标：让你戴着蓝牙耳机高质量听 Windows 电脑声音（A2DP，不切入蓝牙免提 HFP 模式），同时通过同一局域网在 Windows 与 Android 间实现**学科语音输入、智能口语整理、电脑通用系统麦克风、万能剪贴板与文件双向互传**。
+核心目标：让你戴着蓝牙耳机高质量听 Windows 电脑声音（A2DP，不切入蓝牙免提 HFP 模式），同时通过同一局域网在 Windows 与 Android 间实现**千问实时语音识别、鼠键自由自定义语音快捷键、学科语音输入、智能口语整理、电脑通用系统麦克风、万能剪贴板与文件双向互传**。
 
 ---
 
-## v0.5.0 核心特性
+## v0.5.1 新增与核心修复
+
+1. **接入阿里云百炼千问实时语音识别 (`qwen3-asr-flash-realtime`)**
+   - 保留现有 `fun-asr-realtime` 与 `paraformer-realtime-v2`，新增官方 `qwen3-asr-flash-realtime`，采用可扩展多协议百炼识别目录。
+   - 严格按阿里云百炼官方 Realtime WebSocket 协议实现（`wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime`、`OpenAI-Beta: realtime=v1`、`session.update` + `corpus.text`、`input_audio_buffer.append`、`input_audio_buffer.commit` + `session.finish`），确保动态字幕修正、尾句完整不丢、去重防重贴。
+   - 复用现有百炼 API Key，保留已配置的润色模型（如 `qwen3.8-flash`），识别模型与润色模型完全解耦；支持学科与个人词典上下文增强、可选备用识别模型、一键连接耗时测试、3 秒实录语音测试与本地累计次数/时长统计。
+   - 全面兼容电脑本机麦克风、Android 手机作为 Saydra 麦克风、键盘快捷键、鼠标侧键与悬浮球；**电脑通用系统麦克风继续保持纯音频直通，绝不调用云端识别**。
+2. **彻底修复 Alt 全局快捷键失效与电脑⇄手机 10 态远程录音同步**
+   - 修复 `desktop/src/main/index.ts` 在手机麦克风模式下发 `remote.trigger(start)` 后误执行 `refuseStart()` 导致状态机立即复位的根因。
+   - 支持左 Alt、右 Alt、左右 Alt 同绑及多快捷键并行；建立电脑⇄手机 **10 态同步状态机**（空闲 / 请求启动 / 等待手机确认 / 正在录音 / 请求停止 / 正在识别 / 正在润色 / 已完成 / 已取消 / 异常）与独立 `triggerId` 会话隔离，正确处理快按快松、防重复启动、断网复位。
+   - Android 端收到远程触发后回传 `remote.ack`，在未连接、非听写模式、缺少录音权限或受 Android 后台/锁屏限制时于电脑端明确提示原因，**绝不静默失败，绝不自动回退蓝牙耳机麦克风**。
+   - 加固 Windows `WH_KEYBOARD_LL` 全局键盘钩子（休眠唤醒与锁屏解锁自动重建），并在设置页新增快捷键诊断面板与手动重初始化按钮。
+3. **新增鼠标侧键自定义语音快捷键 (`WH_MOUSE_LL`)**
+   - 原生支持 `鼠标侧键 1 (XButton1)`、`鼠标侧键 2 (XButton2)`、`鼠标中键` 及键鼠组合（无需安装 Logitech/Razer 等任何第三方鼠标驱动）。
+   - 支持同功能多快捷键并存，每条快捷键可独立配置 3 种触发模式（**按住说话** / **单击切换** / **智能混合** + 自定义长按判定时间默认 300ms）、8 种动作（语音输入 / 语音翻译 / 改写选中文字 / 粘贴上次转录 / 取消录音 / 开关 AI 润色 / 切换学科模式 / 通用麦静音）。
+   - 支持拦截或保留原始鼠标侧键功能（默认拦截，防止录音时浏览器意外后退/前进；禁用或退出后立即恢复），支持按应用白名单/黑名单控制、中文清晰键名显示、冲突检测、鼠标按键实时检测与「一键应用推荐预设」（右 Alt 智能混合 + 鼠标侧键 1 按住说话 + 鼠标侧键 2 单击免提 + Esc 取消，绝不强制覆盖用户原有配置）。
+
+---
+
+## v0.5.0 核心特性（全部保留）
 
 1. **万能剪贴板（Windows ⇄ Android）**
    - **双向同步与独立开关**：支持文字、图片/截图、链接双向互传，完整保留原有换行、空格、特殊符号与数学符号；支持「电脑 → 手机」「手机 → 电脑」两个方向独立开关及「自动 / 手动」模式；支持手动重发相同内容；防循环回推；**断线重连后绝不补发断线期间复制的内容**；不干扰语音自动粘贴。
@@ -58,6 +77,9 @@ desktop/data/models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/
 cd desktop
 npm install
 npm run typecheck
+npm run test:v051
+npm run test:hotkey
+npm run test:bailian
 npm run test:v050
 npm run test:lan
 npm run test:paste

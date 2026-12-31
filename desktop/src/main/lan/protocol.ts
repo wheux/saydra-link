@@ -14,6 +14,7 @@ export const TARGET_FRAME_MS = 40
 export interface AudioStartMsg {
   type: 'audio.start'
   sessionId: string
+  triggerId?: string // 若由电脑快捷键远程触发，回传对应 triggerId 以便 10 态同步状态机精确绑定
   purpose?: AudioPurpose // 'dictate'（默认，Saydra 听写）或 'system_mic'（电脑通用麦克风，只传声音）
   refine?: RefineMode // 仅 purpose='dictate' 生效：'raw' 原样输出（默认）或 'ai' 大模型润色
   subject?: SubjectMode
@@ -74,6 +75,15 @@ export interface TransferTextMsg {
   createdAt?: number
 }
 
+export interface RemoteAckMsg {
+  type: 'remote.ack'
+  triggerId: string
+  action: 'start' | 'stop' | 'cancel'
+  ok: boolean
+  reason?: string
+  detail?: string
+}
+
 export interface DictSyncMsg {
   type: 'dict.sync'
   rules: SubjectDictRule[]
@@ -99,6 +109,7 @@ export type ClientControlMsg =
   | TransferTextMsg
   | TransferProgressMsg
   | DictSyncMsg
+  | RemoteAckMsg
 
 export interface AudioResultPayload {
   type: 'audio.result'

@@ -417,7 +417,7 @@ async function runAllTests(): Promise<void> {
     focusContext: null,
     config: { ...DEFAULT_SUBJECT_SPEECH_CONFIG, pipelineMode: 'hybrid', processMode: 'hybrid_ai', subjectMode: 'chemistry', formulaFormat: 'unicode', aiTimeoutMs: 500 },
     userHotwords: [],
-    overrideTargets: [{ provider: 'custom', endpoint: { name: 'OfflineTest', baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'test' }, model: 'test-model' }]
+    overrideTargets: [{ endpoint: { name: 'OfflineTest', baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'test' }, model: 'test-model' }]
   })
   assert.ok(unreachableRes.snapshot.finalText.includes('SO₄²⁻'), '网络不可达时必须自动回退本地化学规则结果')
   assert.ok(Boolean(unreachableRes.snapshot.aiFallbackReason), '网络失败应记录回退原因')

@@ -74,8 +74,14 @@ class LanSessionClient(
     private val _textAcks = MutableSharedFlow<TextSendResult>(extraBufferCapacity = 8)
     val textAcks: SharedFlow<TextSendResult> = _textAcks.asSharedFlow()
 
-    private val _remoteTriggers = MutableSharedFlow<String>(extraBufferCapacity = 8)
-    val remoteTriggers: SharedFlow<String> = _remoteTriggers.asSharedFlow()
+    data class RemoteTriggerCmd(
+        val action: String,
+        val triggerId: String = "",
+        val reason: String = ""
+    )
+
+    private val _remoteTriggers = MutableSharedFlow<RemoteTriggerCmd>(extraBufferCapacity = 16)
+    val remoteTriggers: SharedFlow<RemoteTriggerCmd> = _remoteTriggers.asSharedFlow()
 
     private val _disconnectedEvents = MutableSharedFlow<Pair<DisconnectCategory, String>>(extraBufferCapacity = 8)
     val disconnectedEvents: SharedFlow<Pair<DisconnectCategory, String>> = _disconnectedEvents.asSharedFlow()
@@ -370,7 +376,9 @@ class LanSessionClient(
             }
             "remote.trigger" -> {
                 val action = json.optString("action")
-                if (action.isNotBlank()) _remoteTriggers.tryEmit(action)
+                val triggerId = json.optString("triggerId", "")
+                val reason = json.optString("reason", "")
+                if (action.isNotBlank()) _remoteTriggers.tryEmit(RemoteTriggerCmd(action, triggerId, reason))
             }
             "transfer.item" -> {
                 val it = json.optJSONObject("item") ?: return
@@ -423,12 +431,18 @@ class LanSessionClient(
         return ws.send(obj.toString())
     }
 
-    fun sendAudioStart(sessionId: UUID, purpose: String = "dictate", refine: String = "raw"): Boolean {
+    fun sendAudioStart(
+        sessionId: UUID,
+        purpose: String = "dictate",
+        refine: String = "raw",
+        triggerId: String? = null
+    ): Boolean {
         val ws = webSocket ?: return false
         if (purpose == "dictate") clearPartialCaption()
         val obj = JSONObject().apply {
             put("type", "audio.start")
             put("sessionId", sessionId.toString())
+            if (!triggerId.isNullOrBlank()) put("triggerId", triggerId)
             put("purpose", purpose)
             if (purpose == "dictate") put("refine", refine)
             put("encoding", "pcm_s16le")
@@ -436,6 +450,25 @@ class LanSessionClient(
             put("channels", AudioFrameCodec.CHANNELS)
             put("frameMs", AudioFrameCodec.FRAME_MS)
             put("startedAt", System.currentTimeMillis())
+        }
+        return ws.send(obj.toString())
+    }
+
+    fun sendRemoteAck(
+        triggerId: String,
+        action: String,
+        ok: Boolean,
+        reason: String = if (ok) "ok" else "error",
+        detail: String = ""
+    ): Boolean {
+        val ws = webSocket ?: return false
+        val obj = JSONObject().apply {
+            put("type", "remote.ack")
+            put("triggerId", triggerId)
+            put("action", action)
+            put("ok", ok)
+            put("reason", reason)
+            put("detail", detail)
         }
         return ws.send(obj.toString())
     }

@@ -13,7 +13,7 @@ import type { FocusContext } from '../shared/types'
 import type { SpeechResultSnapshot, SubjectSpeechConfig } from '../shared/v050-types'
 import { transcribeAndPolishDirectAudio } from './asr/multimodal-direct'
 import { analyzeSpeechActivity, isMeaningfulTranscript } from './asr/vad-filter'
-import { chatWithFallback, type RefineTarget } from './llm'
+import { chatWithFallback, type ChatTarget } from './llm'
 import { buildSubjectRefineSystemPrompt, postProcessModelOutput, wrapTranscriptForPolish } from './prompts'
 
 export interface SpeechPipelineRunInput {
@@ -29,7 +29,7 @@ export interface SpeechPipelineRunInput {
   overrideSubject?: SubjectMode
   overrideFormat?: FormulaOutputFormat
   overrideProcessMode?: SpeechProcessMode
-  overrideTargets?: readonly RefineTarget[] // 供离线/自动化测试注入目标模型，避免触发 Electron settings
+  overrideTargets?: ChatTarget[] // 供离线/自动化测试注入目标模型，避免触发 Electron settings
   signal?: AbortSignal
 }
 

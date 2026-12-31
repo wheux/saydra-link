@@ -192,11 +192,13 @@ class AppController(context: Context) {
 
     @Volatile private var activeAudioSessionId: UUID? = null
     @Volatile private var activeAudioPurpose: String? = null
+    @Volatile private var activeTriggerId: String? = null
+    @Volatile private var isAppForegrounded: Boolean = true
     @Volatile private var pendingTextMsgId: String? = null
     private val activeTransferIds = mutableSetOf<String>()
     private var deferredInstallRequested = false
 
-    var onRemoteStartRequested: (() -> Unit)? = null
+    var onRemoteStartRequested: ((triggerId: String) -> Unit)? = null
     var onRequestInstallApk: ((File) -> Unit)? = null
 
     init {
@@ -467,18 +469,49 @@ class AppController(context: Context) {
             }
         }
         scope.launch {
-            lan.remoteTriggers.collect { action ->
-                when (action) {
+            lan.remoteTriggers.collect { cmd ->
+                val tid = cmd.triggerId
+                when (cmd.action) {
                     "start" -> {
-                        if (_state.value.mode == AppMode.MIC && !_state.value.micRecording && !_state.value.micStarting) {
-                            onRemoteStartRequested?.invoke()
+                        if (_state.value.mode != AppMode.MIC) {
+                            val detail = "手机当前处于「${_state.value.mode.shortLabel}」模式，请切回「听写」模式后再用电脑快捷键触发"
+                            lan.sendRemoteAck(tid, "start", false, "wrong_mode", detail)
+                            _state.update { it.copy(micBanner = detail) }
+                            return@collect
+                        }
+                        if (!isAppForegrounded) {
+                            val detail = "手机 Saydra Link 当前在后台或锁屏状态，受 Android 系统后台录音限制无法远程启动听写，请点亮并切回前台"
+                            lan.sendRemoteAck(tid, "start", false, "background_restricted", detail)
+                            return@collect
+                        }
+                        if (_state.value.micRecording || _state.value.micStarting) {
+                            lan.sendRemoteAck(tid, "start", true, "ok", "手机已在录音中")
+                            return@collect
+                        }
+                        val cb = onRemoteStartRequested
+                        if (cb != null) {
+                            cb.invoke(tid)
+                        } else {
+                            lan.sendRemoteAck(tid, "start", false, "not_ready", "手机端尚未就绪")
                         }
                     }
                     "stop" -> {
-                        if (_state.value.micRecording) stopMicRecording()
+                        if (tid.isNotBlank() && activeTriggerId != null && activeTriggerId != tid) {
+                            return@collect
+                        }
+                        if (_state.value.micRecording || _state.value.micStarting) {
+                            stopMicRecording()
+                        }
+                        lan.sendRemoteAck(tid, "stop", true, "ok", "手机已停止录音")
                     }
                     "cancel" -> {
-                        if (_state.value.micRecording || _state.value.micStarting) cancelMicRecording("pc_cancel")
+                        if (tid.isNotBlank() && activeTriggerId != null && activeTriggerId != tid) {
+                            return@collect
+                        }
+                        if (_state.value.micRecording || _state.value.micStarting) {
+                            cancelMicRecording(cmd.reason.ifBlank { "pc_cancel" })
+                        }
+                        lan.sendRemoteAck(tid, "cancel", true, "ok", "手机已取消录音")
                     }
                 }
             }
@@ -514,11 +547,13 @@ class AppController(context: Context) {
     // ---------- 生命周期与自动重连（只恢复连接，绝不自动开麦，绝不清空配对与草稿） ----------
 
     fun onAppForegrounded() {
+        isAppForegrounded = true
         logDiag("app_foreground", "mode=${_state.value.mode.wireValue}")
         autoReconnectIfAuthorized("foreground_resume")
     }
 
     fun onAppBackgrounded() {
+        isAppForegrounded = false
         logDiag("app_background", "mode=${_state.value.mode.wireValue} sysMic=${_state.value.sysMicStreaming}")
         // Saydra 听写模式首版限定前台：退后台自动取消听写并释放麦克风
         if (_state.value.micRecording || _state.value.micStarting) {
@@ -755,9 +790,25 @@ class AppController(context: Context) {
 
     // ---------- 模式一：手机麦克风（Saydra 听写） ----------
 
-    fun startMicRecording() {
-        if (_state.value.mode != AppMode.MIC) return
-        if (_state.value.micRecording || _state.value.micStarting) return
+    fun rejectRemoteStart(triggerId: String, reason: String, detail: String) {
+        if (triggerId.isNotBlank()) {
+            lan.sendRemoteAck(triggerId, "start", false, reason, detail)
+        }
+    }
+
+    fun startMicRecording(triggerId: String? = null) {
+        if (_state.value.mode != AppMode.MIC) {
+            if (!triggerId.isNullOrBlank()) {
+                lan.sendRemoteAck(triggerId, "start", false, "wrong_mode", "手机当前不在「听写」模式")
+            }
+            return
+        }
+        if (_state.value.micRecording || _state.value.micStarting) {
+            if (!triggerId.isNullOrBlank()) {
+                lan.sendRemoteAck(triggerId, "start", true, "ok", "手机已在录音中")
+            }
+            return
+        }
         if (!lan.isConnected()) {
             _state.update { it.copy(micBanner = "尚未连接到电脑，请点击上方「重新连接」或等待自动重连") }
             return
@@ -766,6 +817,7 @@ class AppController(context: Context) {
         val sid = UUID.randomUUID()
         activeAudioSessionId = sid
         activeAudioPurpose = "dictate"
+        activeTriggerId = triggerId?.takeIf { it.isNotBlank() }
         _state.update {
             it.copy(
                 micStarting = true,
@@ -776,9 +828,10 @@ class AppController(context: Context) {
             )
         }
 
-        if (!lan.sendAudioStart(sid, "dictate", _state.value.micRefineMode.wireValue)) {
+        if (!lan.sendAudioStart(sid, "dictate", _state.value.micRefineMode.wireValue, triggerId)) {
             activeAudioSessionId = null
             activeAudioPurpose = null
+            activeTriggerId = null
             _state.update { it.copy(micStarting = false, micBanner = "发送开始指令失败，连接可能已断开") }
             return
         }
@@ -800,12 +853,19 @@ class AppController(context: Context) {
         )
         if (!started) {
             lan.sendAudioCancel(sid, "mic_open_failed")
+            if (!triggerId.isNullOrBlank()) {
+                lan.sendRemoteAck(triggerId, "start", false, "mic_open_failed", "手机麦克风初始化失败或被其他应用占用")
+            }
             activeAudioSessionId = null
             activeAudioPurpose = null
+            activeTriggerId = null
             _state.update { it.copy(micStarting = false, micLevel = 0f) }
             return
         }
 
+        if (!triggerId.isNullOrBlank()) {
+            lan.sendRemoteAck(triggerId, "start", true, "ok", "手机已开始采集语音")
+        }
         _state.update {
             it.copy(
                 micStarting = false,
@@ -820,6 +880,7 @@ class AppController(context: Context) {
         val sid = activeAudioSessionId ?: return
         activeAudioSessionId = null
         activeAudioPurpose = null
+        activeTriggerId = null
         val summary = recorder.stop()
         // 停止录音只结束当前录音状态，绝不影响已授权电脑和当前网络连接！
         _state.update {
@@ -847,6 +908,7 @@ class AppController(context: Context) {
         if (activeAudioPurpose == "dictate") {
             activeAudioSessionId = null
             activeAudioPurpose = null
+            activeTriggerId = null
         }
         recorder.stop()
         if (sid != null) {
@@ -963,6 +1025,7 @@ class AppController(context: Context) {
     private fun stopAnyAudioCaptureLocally(reason: String) {
         activeAudioSessionId = null
         activeAudioPurpose = null
+        activeTriggerId = null
         recorder.stop()
         SystemMicForegroundService.stop(appContext)
         _state.update {

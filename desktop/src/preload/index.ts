@@ -1,21 +1,24 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { LiveText } from '../shared/live-text'
-import {
-  IPC,
-  type BarActionName,
-  type BarAlert,
-  type AnswerPayload,
-  type BailianAsrModel,
-  type BarView,
-  type PcmSource,
-  type PublicSettings,
-  type RecordingRequest,
-  type SettingsInput,
-  type TestResult,
-  type TryRefineResult,
-  type RefineProvider,
-  type VoiceStats
+import type {
+  AnswerPayload,
+  AsrUsageStats,
+  BailianAsrModel,
+  BailianModelMeta,
+  BarActionName,
+  BarAlert,
+  BarView,
+  PcmSource,
+  PublicSettings,
+  RecordingRequest,
+  SettingsInput,
+  TestResult,
+  TryRefineResult,
+  RefineProvider,
+  VoiceStats
 } from '../shared/types'
+import type { ShortcutConfigV2, ShortcutDiagnostics } from '../shared/keys'
+import { IPC } from '../shared/types'
 import {
   CLIPBOARD_IPC,
   LAN_IPC,
@@ -96,6 +99,11 @@ const api = {
     ipcRenderer.invoke(IPC.testCustom, baseUrl, apiKey, serviceId),
   testBailian: (apiKey?: string, model?: BailianAsrModel): Promise<TestResult> =>
     ipcRenderer.invoke(IPC.testBailian, apiKey, model),
+  testBailianRecognize: (pcm: Float32Array, apiKey?: string, model?: BailianAsrModel): Promise<TestResult> =>
+    ipcRenderer.invoke(IPC.testBailianRecognize, pcm, apiKey, model),
+  listBailianModels: (): Promise<BailianModelMeta[]> => ipcRenderer.invoke(IPC.listBailianModels),
+  getAsrUsageStats: (): Promise<AsrUsageStats> => ipcRenderer.invoke(IPC.getAsrUsageStats),
+  resetAsrUsageStats: (): Promise<AsrUsageStats> => ipcRenderer.invoke(IPC.resetAsrUsageStats),
   testSiliconflow: (apiKey?: string): Promise<TestResult> => ipcRenderer.invoke(IPC.testSiliconflow, apiKey),
   tryRefine: (provider: RefineProvider, serviceId?: string): Promise<TryRefineResult> =>
     ipcRenderer.invoke(IPC.tryRefine, provider, serviceId),
@@ -122,7 +130,19 @@ const api = {
   openDataDir: (): Promise<void> => ipcRenderer.invoke(HUB.openDataDir),
   copyDiagnostics: (): Promise<void> => ipcRenderer.invoke(HUB.copyDiagnostics),
   captureShortcut: (target: ShortcutTarget): Promise<CaptureResult> => ipcRenderer.invoke(HUB.captureShortcut, target),
+  captureShortcutEntry: (entryId?: string): Promise<CaptureResult> =>
+    ipcRenderer.invoke(HUB.captureShortcutEntry, entryId),
   cancelCapture: (): Promise<void> => ipcRenderer.invoke(HUB.cancelCapture),
+  getShortcutConfigV2: (): Promise<ShortcutConfigV2> => ipcRenderer.invoke(HUB.getShortcutConfigV2),
+  saveShortcutConfigV2: (cfg: ShortcutConfigV2): Promise<ShortcutConfigV2> =>
+    ipcRenderer.invoke(HUB.saveShortcutConfigV2, cfg),
+  applyShortcutPreset: (preset: 'recommended_mouse_alt' | 'default_keyboard'): Promise<ShortcutConfigV2> =>
+    ipcRenderer.invoke(HUB.applyShortcutPreset, preset),
+  getShortcutDiagnostics: (): Promise<ShortcutDiagnostics> => ipcRenderer.invoke(HUB.getShortcutDiagnostics),
+  reinitInputHooks: (): Promise<Result> => ipcRenderer.invoke(HUB.reinitInputHooks),
+  setMouseTestMode: (enabled: boolean) => ipcRenderer.send(HUB.setMouseTestMode, enabled),
+  onMouseTestEvent: (cb: (ev: { vk: number; name: string; down: boolean; at: number }) => void) =>
+    on(HUB.mouseTestEvent, cb),
   permissions: (): Promise<MacPermissions | null> => ipcRenderer.invoke(HUB.permissions),
   grantPermission: (kind: MacPermission): Promise<void> => ipcRenderer.invoke(HUB.grantPermission, kind),
   relaunch: (): Promise<void> => ipcRenderer.invoke(HUB.relaunch),

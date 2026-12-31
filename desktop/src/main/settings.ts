@@ -1,11 +1,19 @@
 import { app, safeStorage } from 'electron'
 import Store from 'electron-store'
-import { DEFAULT_BINDINGS, type ShortcutBindings } from '../shared/keys'
+import {
+  buildDefaultEntriesFromLegacy,
+  DEFAULT_BINDINGS,
+  DEFAULT_LONG_PRESS_MS,
+  type ShortcutBindings,
+  type ShortcutConfigV2,
+  type ShortcutEntry
+} from '../shared/keys'
 import type { Appearance, HistoryRetention } from '../shared/hub'
 import { findLanguage, MAX_TRANSLATE_LANGUAGES } from '../shared/languages'
 import { normalizeBaseUrl, serviceIdForUrl, serviceOf } from '../shared/ai-services'
 import type {
   AsrEngine,
+  AsrUsageStats,
   BailianAsrModel,
   CustomServicePublic,
   KeySource,
@@ -57,10 +65,13 @@ interface Schema {
   customModel: string
   encryptedBailianKey: string // 阿里云百炼, for real-time streaming ASR
   bailianModel: BailianAsrModel
+  bailianFallbackModel: BailianAsrModel | 'local' | ''
   bailianVocab: BailianVocabState | null
+  asrUsageStats: AsrUsageStats | null
   encryptedSiliconflowKey: string // 硅基流动, for cloud recognition
   refineNotes: string // the user's own instructions, appended to the refine prompt
   shortcuts: ShortcutBindings
+  shortcutConfigV2: ShortcutConfigV2 | null
   interactionSounds: boolean
   appearance: Appearance
   microphoneId: string // '' = system default
@@ -107,10 +118,13 @@ const createStore = () => {
       customModel: DEFAULT_CUSTOM_MODEL,
       encryptedBailianKey: '',
       bailianModel: DEFAULT_BAILIAN_MODEL,
+      bailianFallbackModel: 'local',
       bailianVocab: null,
+      asrUsageStats: null,
       encryptedSiliconflowKey: '',
       refineNotes: '',
       shortcuts: DEFAULT_BINDINGS,
+      shortcutConfigV2: null,
       interactionSounds: true,
       appearance: 'system',
       microphoneId: '',
@@ -358,6 +372,57 @@ export function saveSubjectSpeechConfig(patch: Partial<SubjectSpeechConfig>): Su
   return next
 }
 
+export function getBailianFallbackModel(): BailianAsrModel | 'local' | '' {
+  const v = store().get('bailianFallbackModel')
+  return v !== undefined ? v : 'local'
+}
+
+export function getAsrUsageStatsSaved(): AsrUsageStats | null {
+  return store().get('asrUsageStats') ?? null
+}
+
+export function saveAsrUsageStats(stats: AsrUsageStats): void {
+  store().set('asrUsageStats', stats)
+}
+
+export function getShortcutConfigV2(): ShortcutConfigV2 {
+  const saved = store().get('shortcutConfigV2')
+  if (saved && Array.isArray(saved.entries)) {
+    return {
+      entries: saved.entries,
+      mouseHookEnabled: saved.mouseHookEnabled !== false,
+      defaultLongPressMs: saved.defaultLongPressMs || DEFAULT_LONG_PRESS_MS
+    }
+  }
+  // 首次升级：从原有 shortcuts 自动平滑迁移，保留用户全部原有快捷键！
+  const legacy = getShortcuts()
+  return {
+    entries: buildDefaultEntriesFromLegacy(legacy, DEFAULT_LONG_PRESS_MS),
+    mouseHookEnabled: true,
+    defaultLongPressMs: DEFAULT_LONG_PRESS_MS
+  }
+}
+
+export function saveShortcutConfigV2(next: ShortcutConfigV2): ShortcutConfigV2 {
+  const clean: ShortcutConfigV2 = {
+    entries: next.entries,
+    mouseHookEnabled: next.mouseHookEnabled !== false,
+    defaultLongPressMs: Math.max(120, Math.min(2000, Number(next.defaultLongPressMs) || DEFAULT_LONG_PRESS_MS))
+  }
+  store().set('shortcutConfigV2', clean)
+  // 同步主动作到旧 shortcuts 字段，保证浮条提示词与旧模块无缝兼容
+  const firstOf = (action: ShortcutEntry['action']) =>
+    clean.entries.find((e) => e.enabled && e.action === action)?.keys ?? []
+  const legacy: ShortcutBindings = {
+    dictate: firstOf('dictate').length ? firstOf('dictate') : DEFAULT_BINDINGS.dictate,
+    translate: firstOf('translate'),
+    ask: firstOf('ask'),
+    pasteLast: firstOf('pasteLast')
+  }
+  store().set('shortcuts', legacy)
+  return clean
+}
+
 export const getLastRunVersion = (): string => store().get('lastRunVersion')
 export const setLastRunVersion = (v: string) => store().set('lastRunVersion', v)
 export const getMutedByApp = (): boolean => store().get('mutedByApp')
@@ -401,6 +466,7 @@ export function getPublicSettings(): PublicSettings {
     bailianKeySource: source(Boolean(decrypt('encryptedBailianKey')), process.env.REA_BAILIAN_API_KEY),
     bailianReusesCustomKey: !getOwnBailianKey() && Boolean(getCustomQwenKey()),
     bailianModel: getBailianModel(),
+    bailianFallbackModel: getBailianFallbackModel(),
     hasSiliconflowKey: Boolean(getSiliconflowKey()),
     siliconflowKeySource: source(Boolean(decrypt('encryptedSiliconflowKey')), process.env.REA_SF_API_KEY),
     refineProvider: activeId === 'groq' ? 'groq' : 'custom',
@@ -531,6 +597,7 @@ export function saveSettings(input: SettingsInput): void {
     stepBackBailianIfMissing()
   }
   if (input.bailianModel) store().set('bailianModel', input.bailianModel)
+  if (input.bailianFallbackModel !== undefined) store().set('bailianFallbackModel', input.bailianFallbackModel)
   if (input.siliconflowKey?.trim()) store().set('encryptedSiliconflowKey', encrypt(input.siliconflowKey.trim()))
   else if (input.siliconflowKey === '') {
     store().set('encryptedSiliconflowKey', '')
@@ -552,7 +619,39 @@ export function saveSettings(input: SettingsInput): void {
       else store().set('refineProvider', 'custom')
     }
   }
-  if (input.shortcuts) store().set('shortcuts', input.shortcuts)
+  if (input.shortcuts) {
+    store().set('shortcuts', input.shortcuts)
+    // 若通过旧入口修改 shortcuts，同步更新对应主条目而不抹掉用户额外的鼠标侧键绑定
+    const curV2 = getShortcutConfigV2()
+    const updatedEntries = [...curV2.entries]
+    const syncLegacyAction = (action: 'dictate' | 'translate' | 'ask' | 'pasteLast', keys: number[]) => {
+      const idx = updatedEntries.findIndex((e) => e.action === action && e.id.startsWith('legacy-'))
+      if (!keys.length) {
+        if (idx >= 0) updatedEntries.splice(idx, 1)
+        return
+      }
+      if (idx >= 0) {
+        updatedEntries[idx] = { ...updatedEntries[idx], keys: [...keys] }
+      } else {
+        updatedEntries.unshift({
+          id: `legacy-${action}`,
+          action,
+          keys: [...keys],
+          triggerMode: action === 'pasteLast' ? 'toggle' : 'hybrid',
+          longPressMs: curV2.defaultLongPressMs,
+          interceptOriginal: true,
+          appScope: 'all',
+          appList: [],
+          enabled: true
+        })
+      }
+    }
+    syncLegacyAction('dictate', input.shortcuts.dictate)
+    syncLegacyAction('translate', input.shortcuts.translate)
+    syncLegacyAction('ask', input.shortcuts.ask)
+    syncLegacyAction('pasteLast', input.shortcuts.pasteLast)
+    store().set('shortcutConfigV2', { ...curV2, entries: updatedEntries })
+  }
   if (input.interactionSounds !== undefined) store().set('interactionSounds', input.interactionSounds)
   if (input.appearance) store().set('appearance', input.appearance)
   if (input.microphoneId !== undefined) store().set('microphoneId', input.microphoneId)

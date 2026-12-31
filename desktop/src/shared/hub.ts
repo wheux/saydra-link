@@ -113,7 +113,15 @@ export const HUB = {
   openDataDir: 'hub:open-data-dir',
   copyDiagnostics: 'hub:copy-diagnostics', // timings and setup to the clipboard, for 「觉得慢」 reports
   captureShortcut: 'hub:capture-shortcut',
+  captureShortcutEntry: 'hub:capture-shortcut-entry',
   cancelCapture: 'hub:cancel-capture',
+  getShortcutConfigV2: 'hub:shortcut-v2-get',
+  saveShortcutConfigV2: 'hub:shortcut-v2-save',
+  applyShortcutPreset: 'hub:shortcut-v2-preset',
+  getShortcutDiagnostics: 'hub:shortcut-diagnostics',
+  reinitInputHooks: 'hub:shortcut-reinit-hooks',
+  setMouseTestMode: 'hub:mouse-test-mode',
+  mouseTestEvent: 'hub:mouse-test-event',
   permissions: 'hub:permissions', // macOS; null elsewhere
   grantPermission: 'hub:grant-permission',
   relaunch: 'hub:relaunch',

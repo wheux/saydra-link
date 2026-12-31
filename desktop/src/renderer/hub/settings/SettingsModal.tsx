@@ -9,6 +9,8 @@ import { Button, Icon, IconButton, Segmented, Switch, type IconName } from '../u
 import { MicModal, Row, Section, ShortcutInput, TranslationLanguages } from './Controls'
 import { PhoneLinkPanel } from './PhoneLinkPanel'
 import { SubjectSpeechSettings } from './SubjectSpeechSettings'
+import { ShortcutManagerPanel } from './ShortcutManagerPanel'
+import { BailianModelPanel } from './BailianModelPanel'
 import { GROQ_KEYS_URL, KeyField, ModelPicker, ServiceSelect, TryRefine, useModelList, useSettingsState, type Save } from './ModelService'
 import { AI_SERVICES, customServiceTitle, OTHER_SERVICE, pickModel, serviceIdForUrl, serviceOf } from '../../../shared/ai-services'
 
@@ -37,19 +39,8 @@ function GeneralPage({ s, save }: { s: PublicSettings; save: Save }) {
   return (
     <div class="set-page">
       <h2 class="set-title">设置</h2>
-      <Section icon="keyboard" title="快捷键">
-        <Row title="语音输入" description="按住说话，轻按进入免提。" top>
-          <ShortcutInput target="dictate" value={s.shortcuts.dictate} canDisable={false} onChange={setShortcut('dictate')} />
-        </Row>
-        <Row title="翻译" description="按下开始或停止翻译。" top>
-          <ShortcutInput target="translate" value={s.shortcuts.translate} canDisable onChange={setShortcut('translate')} />
-        </Row>
-        <Row title="改写选中文字" description="选中文字后语音改写或提问。" top>
-          <ShortcutInput target="ask" value={s.shortcuts.ask} canDisable onChange={setShortcut('ask')} />
-        </Row>
-        <Row title="粘贴上一次转录" description="重新粘贴最近一次结果。" top>
-          <ShortcutInput target="pasteLast" value={s.shortcuts.pasteLast} canDisable onChange={setShortcut('pasteLast')} />
-        </Row>
+      <Section icon="keyboard" title="快捷键与鼠标侧键">
+        <ShortcutManagerPanel />
       </Section>
       <Section icon="translate" title="语言">
         <Row title="翻译目标" description="最多选 3 种语言，录音时可切换。" top>
@@ -554,39 +545,7 @@ function ModelsPage({ s, save }: { s: PublicSettings; save: Save }) {
             <option value="groq">Groq Whisper</option>
           </select>
         </Row>
-        {s.asrEngine === 'bailian' && (
-          <div class="inline-subcard">
-            <Row title="识别模型">
-              <select
-                class="field select"
-                value={s.bailianModel}
-                onChange={(e) => void save({ bailianModel: e.currentTarget.value as BailianAsrModel })}
-              >
-                <option value="fun-asr-realtime">Fun-ASR 实时（推荐）</option>
-                <option value="paraformer-realtime-v2">Paraformer v2（更省）</option>
-              </select>
-            </Row>
-            <Row
-              title="API key"
-              description={
-                <a class="link no-gap" onClick={() => void window.rea.openExternal(BAILIAN_KEYS_URL)}>
-                  去百炼申请 ↗
-                </a>
-              }
-              top
-            >
-              <KeyField
-                placeholder="粘贴百炼 API key"
-                source={s.bailianKeySource}
-                stateLabel={s.bailianReusesCustomKey ? '已复用通义千问 key' : undefined}
-                saved={s.hasBailianKey}
-                test={(k) => window.rea.testBailian(k, s.bailianModel)}
-                onSaved={(k) => save({ bailianKey: k })}
-                onClear={() => save({ bailianKey: '' }, '已清除阿里云百炼 key')}
-              />
-            </Row>
-          </div>
-        )}
+        {s.asrEngine === 'bailian' && <BailianModelPanel s={s} save={save} />}
         {s.asrEngine === 'siliconflow' && (
           <div class="inline-subcard">
             <Row

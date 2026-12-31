@@ -33,6 +33,18 @@ export const MODEL_HOTWORD_CAPABILITIES: readonly ModelHotwordCapability[] = Obj
     note: '本机 SenseVoice 识别层不支持热词；自动通过第二层大模型词典与第三层本地确定性纠错生效。'
   },
   {
+    id: 'bailian:qwen3-asr-flash-realtime',
+    name: '阿里云百炼 Qwen3-ASR Flash 实时',
+    supported: true,
+    kind: 'context',
+    maxTerms: 150,
+    maxChars: 1500,
+    maxTermChars: 24,
+    supportsDynamicUpdate: true,
+    supportsOffline: false,
+    note: '使用官方 Realtime WebSocket 协议，通过 session.update 的 corpus.text 实时注入当前学科与个人词典上下文，无需预创建词表。'
+  },
+  {
     id: 'bailian:fun-asr-realtime',
     name: '阿里云百炼 Fun-ASR 实时',
     supported: true,

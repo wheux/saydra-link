@@ -23,7 +23,21 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { monitorEventLoopDelay } from 'node:perf_hooks'
 import { HUB, type AskResult, type MacPermission, type UpdateState } from '../shared/hub'
-import { shortcutLabel, VK, type DictationMode } from '../shared/keys'
+import {
+  buildDefaultEntriesFromLegacy,
+  buildRecommendedMouseAltPreset,
+  DEFAULT_BINDINGS,
+  isMouseKey,
+  keyName,
+  shortcutLabel,
+  VK,
+  type DictationMode,
+  type RecordingLifecycleState,
+  type ShortcutAction,
+  type ShortcutConfigV2,
+  type ShortcutDiagnostics,
+  type ShortcutEntry
+} from '../shared/keys'
 import { findLanguage } from '../shared/languages'
 import {
   IPC,
@@ -53,7 +67,7 @@ import {
   type VirtualAudioDeviceInfo,
   type VirtualMicState
 } from '../shared/lan-types'
-import { MODEL_HOTWORD_CAPABILITIES } from '../shared/hotwords'
+import { MODEL_HOTWORD_CAPABILITIES, selectDynamicHotwords } from '../shared/hotwords'
 import type { FormulaOutputFormat, SubjectDictRule, SubjectMode, VoiceCommandAction } from '../shared/speech-engine'
 import type { SpeechResultSnapshot, SubjectSpeechConfig, UniversalClipboardConfig } from '../shared/v050-types'
 import { verifyTargetFocus } from './focus-guard'
@@ -67,15 +81,25 @@ import { runSubjectSpeechPipeline } from './speech-pipeline'
 import { isMeaningfulTranscript } from './asr/vad-filter'
 import { localAsrFailed, preloadLocalAsr, transcribeLocal } from './asr'
 import {
+  BAILIAN_MODEL_CATALOG,
   bailianCompatEndpoint,
   checkBailianKey,
   createBailianStream,
+  getAsrUsageStats,
   getCachedBailianVocabularyId,
+  hydrateAsrUsageStats,
   hydrateBailianVocabularyCache,
+  isQwenRealtimeModel,
+  recordAsrUsage,
+  resetAsrUsageStats,
   syncBailianVocabulary,
+  testBailianRecognition,
   transcribeBailianPcm,
   type BailianStream
 } from './asr/bailian'
+import { createRemoteRecordingFsm } from './remote-recording-fsm'
+import { getKeyboardHookStatus, reinstallKeyboardHook } from './platform/win-keyboard'
+import { getMouseHookStatus, reinstallMouseHook } from './platform/win-mouse'
 import { joinPieces } from './asr/chunk'
 import { createLivePreview, type LivePreview } from './asr/live'
 import { displayText } from '../shared/live-text'
@@ -108,6 +132,8 @@ import {
   getApiKey,
   getAppearance,
   getAsrEngine,
+  getAsrUsageStatsSaved,
+  getBailianFallbackModel,
   getBailianKey,
   getBailianModel,
   getBailianVocab,
@@ -122,6 +148,7 @@ import {
   getMuteWhileDictating,
   getPublicSettings,
   getSaveRecordings,
+  getShortcutConfigV2,
   getShortcuts,
   getShowIdleBar,
   getPasteMissedAlert,
@@ -136,6 +163,8 @@ import {
   getSiliconflowKey,
   getAutoUpdate,
   getLastRunVersion,
+  saveAsrUsageStats,
+  saveShortcutConfigV2,
   saveSubjectSpeechConfig,
   saveUniversalClipboardConfig,
   setBailianVocab,
@@ -511,28 +540,71 @@ async function transcribeOnDevice(job: Job): Promise<string> {
 let sfKeyWarned = false
 let bailianKeyWarned = false
 
+function bailianCorpusTermsForCurrentSubject(): string[] {
+  const cfg = getSubjectSpeechConfig()
+  return selectDynamicHotwords({
+    subject: cfg.subjectMode,
+    userTerms: getDb().terms(),
+    capabilityId: 'bailian:qwen3-asr-flash-realtime'
+  })
+}
+
 async function recognize(job: Job): Promise<Recognized> {
   const engine = getAsrEngine()
   if (engine === 'bailian' && Boolean(getBailianKey())) {
     const key = getBailianKey()
     const model = getBailianModel()
+    const corpusTerms = isQwenRealtimeModel(model) ? bailianCorpusTermsForCurrentSubject() : undefined
     try {
       let said: string
+      let metrics: { connectMs: number | null; recognizeMs: number | null; audioMs: number } | null = null
       if (job.bailian) {
         const stream = job.bailian
         job.bailian = null
         said = await stream.finish()
+        metrics = stream.getMetrics()
       } else {
         const pcm = job.pcm ?? (await decodeInBar(job.audio))
         if (!pcm) throw new Error('录音解码失败')
         said = await transcribeBailianPcm(key, pcm, {
           model,
-          vocabularyId: getCachedBailianVocabularyId(key, model)
+          vocabularyId: getCachedBailianVocabularyId(key, model),
+          corpusTerms
         })
+      }
+      if (metrics) {
+        const updated = recordAsrUsage({
+          model,
+          audioMs: metrics.audioMs || job.recordMs,
+          connectMs: metrics.connectMs,
+          recognizeMs: metrics.recognizeMs
+        })
+        saveAsrUsageStats(updated)
+      } else {
+        saveAsrUsageStats(getAsrUsageStats())
       }
       return { raw: applyHeardAs(said), engine: 'bailian' }
     } catch (err) {
-      console.warn('bailian recognition failed, falling back to local model', err)
+      console.warn(`bailian(${model}) recognition failed:`, err)
+      const errMsg = err instanceof Error ? err.message : String(err)
+      saveAsrUsageStats(recordAsrUsage({ model, audioMs: 0, error: errMsg }))
+      const fb = getBailianFallbackModel()
+      if (fb && fb !== 'local' && fb !== model) {
+        try {
+          const pcm = job.pcm ?? (await decodeInBar(job.audio))
+          if (pcm) {
+            const fbText = await transcribeBailianPcm(key, pcm, {
+              model: fb,
+              vocabularyId: getCachedBailianVocabularyId(key, fb),
+              corpusTerms: isQwenRealtimeModel(fb) ? bailianCorpusTermsForCurrentSubject() : undefined
+            })
+            saveAsrUsageStats(getAsrUsageStats())
+            return { raw: applyHeardAs(fbText), engine: 'bailian' }
+          }
+        } catch (fbErr) {
+          console.warn(`bailian fallback(${fb}) also failed:`, fbErr)
+        }
+      }
       if (err instanceof ApiError && (err.kind === 'auth' || err.kind === 'rate_limit') && !bailianKeyWarned) {
         bailianKeyWarned = true
         showAlert({
@@ -542,8 +614,6 @@ async function recognize(job: Job): Promise<Recognized> {
           actions: [{ label: '打开设置', action: 'open-settings', primary: true }]
         })
       } else if (err instanceof ApiError && err.kind === 'network' && !bailianKeyWarned && !SELFTEST_WAV) {
-        // Non-101 WS handshakes mask 401 as a generic network error: verify the key asynchronously
-        // without delaying local fallback so an expired key still notifies the user once.
         void apiRequest(bailianCompatEndpoint(key), '/models', { method: 'GET' }, { timeoutMs: 5000, attempts: 1 }).catch((e) => {
           if (e instanceof ApiError && e.kind === 'auth' && !bailianKeyWarned) {
             bailianKeyWarned = true
@@ -556,7 +626,6 @@ async function recognize(job: Job): Promise<Recognized> {
           }
         })
       }
-      // Fall through to local SenseVoice (or Groq Whisper if local is unavailable).
     }
   }
   const cloud = engine === 'siliconflow' && Boolean(getSiliconflowKey())
@@ -1184,6 +1253,7 @@ function startAudioStream(onPartial?: (settled: string, tail: string) => void, e
       apiKey: key,
       model,
       vocabularyId: getCachedBailianVocabularyId(key, model),
+      corpusTerms: isQwenRealtimeModel(model) ? bailianCorpusTermsForCurrentSubject() : undefined,
       onText: showPreview
         ? (settled, tail) => {
             if (view.kind !== 'recording' && view.kind !== 'processing') return
@@ -1357,27 +1427,106 @@ function beginAsk(fromStart: boolean): void {
   })
 }
 
+// 快捷键诊断与前台应用轻量缓存（绝不在钩子回调中做同步耗时 Win32 查询）
+let cachedFrontAppName: string | null = null
+let lastTriggerAt: number | null = null
+let lastTriggerLabel: string | null = null
+let lastTriggerAction: ShortcutAction | null = null
+let lastShortcutFailure: string | null = null
+let localRecordingLifecycle: RecordingLifecycleState = 'idle'
+let mouseTestMode = false
+
+const SUBJECT_CYCLE_ORDER: SubjectMode[] = ['daily', 'math', 'physics', 'chemistry', 'biology', 'auto']
+
+const remoteFsm = createRemoteRecordingFsm({
+  isPhoneConnected: () => Boolean(lanServer?.isPhoneConnected),
+  sendTrigger: (action, triggerId, reason) => Boolean(lanServer?.sendRemoteTrigger(action, triggerId, reason)),
+  onStateChange: (st, meta) => {
+    if (st === 'awaiting_phone_ack') {
+      placeBar(bar)
+      raiseBar(bar)
+      setView({ kind: 'processing', mode: 'dictate', source: 'phone-audio' })
+    } else if (st === 'cancelled' || st === 'error') {
+      if (meta?.reason) lastShortcutFailure = meta.reason
+      if (view.kind === 'recording' || view.kind === 'processing') setView({ kind: 'idle' })
+    }
+  },
+  onErrorNotice: (title, description) => {
+    lastShortcutFailure = `${title}：${description}`
+    setView({ kind: 'idle' })
+    showAlert({
+      id: 'phone-remote-error',
+      title,
+      description,
+      actions: [{ label: '打开设置', action: 'open-settings', primary: true }],
+      autoHideMs: 6000
+    })
+  },
+  onForceResetInputMachine: () => {
+    keys.forceReset()
+  }
+})
+
+function currentRecordingLifecycleState(): RecordingLifecycleState {
+  if (remoteFsm.state !== 'idle') return remoteFsm.state
+  return localRecordingLifecycle
+}
+
 const keyHandlers: DictationKeyHandlers = {
-  isBusy: () => busy,
-  onStart: (m) => {
-    // 当麦克风设为「手机麦克风（局域网）」时，绝不开启 Windows 本地麦克风（防止触发蓝牙 HFP）。
-    // 若手机已连接，通过右 Alt 联动下发远程触发；未连接则给出明确提示。
-    if (!SELFTEST_WAV && getMicrophoneId() === PHONE_MIC_ID) {
-      if (lanServer?.isPhoneConnected) {
-        lanServer.sendRemoteTrigger('start')
-      } else {
-        showAlert({
-          id: 'phone-not-connected',
-          title: '手机麦克风未连接',
-          description: '请在手机端打开 Saydra Link 连接电脑后再开始录音（或在设置中查看配对码）。',
-          actions: [{ label: '打开设置', action: 'open-settings', primary: true }],
-          autoHideMs: 5000
-        })
+  isBusy: () => busy || remoteFsm.state === 'recognizing' || remoteFsm.state === 'polishing',
+  getFrontAppName: () => cachedFrontAppName,
+  getEntries: () => getShortcutConfigV2().entries,
+  onTriggerObserved: (entry) => {
+    lastTriggerAt = Date.now()
+    lastTriggerLabel = shortcutLabel(entry.keys)
+    lastTriggerAction = entry.action
+  },
+  onAction: (action) => {
+    switch (action) {
+      case 'cancelRecording':
+        if (remoteFsm.isActive()) remoteFsm.requestCancel('shortcut_cancel')
+        else if (keys.phase !== 'idle') keys.click('cancel')
+        else cancelProcessing()
+        return
+      case 'toggleRefine': {
+        const next = !getCloudRefineEnabled()
+        saveSettings({ cloudRefineEnabled: next })
+        notifyHub('settings')
+        showAlert({ id: 'toggle-refine', title: next ? '已开启 AI 润色' : '已关闭 AI 润色（仅本地）', autoHideMs: 2200 })
+        return
       }
-      return refuseStart()
+      case 'cycleSubject': {
+        const cur = getSubjectSpeechConfig().subjectMode
+        const next = SUBJECT_CYCLE_ORDER[(SUBJECT_CYCLE_ORDER.indexOf(cur) + 1) % SUBJECT_CYCLE_ORDER.length]
+        const updated = saveSubjectSpeechConfig({ subjectMode: next })
+        getHub()?.webContents.send(SPEECH_IPC.configChanged, updated)
+        showAlert({ id: 'cycle-subj', title: `已切换学科模式：${next}`, autoHideMs: 2200 })
+        return
+      }
+      case 'toggleVmicMute': {
+        const next = !virtualMicState.muted
+        setVmicMuted(next)
+        virtualMicState = { ...virtualMicState, muted: next }
+        bar?.webContents.send(LAN_IPC.vmicSetMuted, next)
+        broadcastLanStatus()
+        showAlert({ id: 'vmic-mute', title: next ? '通用麦克风已静音' : '通用麦克风已取消静音', autoHideMs: 2200 })
+        return
+      }
+    }
+  },
+  onStart: (m) => {
+    // 关键 Bug 修复：当麦克风设为「手机麦克风（局域网）」时，绝不再调用 refuseStart() 破坏键鼠状态机！
+    // 改由 10 态 remoteFsm 统一发远程启动指令并等待手机 remote.ack；绝不自动切换回蓝牙耳机麦克风。
+    if (!SELFTEST_WAV && getMicrophoneId() === PHONE_MIC_ID) {
+      const started = remoteFsm.requestStart()
+      if (!started.ok) {
+        lastShortcutFailure = started.reason || '手机远程启动失败'
+      }
+      return
     }
     const problem = SELFTEST_ASR_ONLY ? null : setupProblem()
     if (problem) {
+      lastShortcutFailure = problem
       showAlert({
         id: 'setup',
         title: '还不能开始',
@@ -1393,6 +1542,7 @@ const keyHandlers: DictationKeyHandlers = {
     }
     void finishTracking()
     activeInputSource = 'local'
+    localRecordingLifecycle = 'recording'
     mode = m
     handsFree = false
     selection = null
@@ -1406,7 +1556,10 @@ const keyHandlers: DictationKeyHandlers = {
     loopDelay.reset()
     warmUpConnections()
     ctx = null
-    void getFocusContext().then((c) => (ctx = c))
+    void getFocusContext().then((c) => {
+      ctx = c
+      if (c?.appName) cachedFrontAppName = c.appName
+    })
     bar.webContents.send(IPC.clearAlert, null)
     placeBar(bar)
     const wrong = raiseBar(bar)
@@ -1414,13 +1567,14 @@ const keyHandlers: DictationKeyHandlers = {
     setView(recordingView())
     bar.webContents.send(IPC.startRecording, {
       seq,
-      wantPcm: getAsrEngine() === 'local',
+      wantPcm: getAsrEngine() === 'local' || getAsrEngine() === 'bailian',
       streamPcm: startAudioStream(),
       sounds: getInteractionSounds(),
       deviceId: getMicrophoneId()
     })
   },
   onModeChange: (m) => {
+    if (remoteFsm.isActive()) return
     if (m === 'translate' && !getTranslateTarget()) {
       noLanguageAlert()
       return keys.click('cancel')
@@ -1431,15 +1585,19 @@ const keyHandlers: DictationKeyHandlers = {
   },
   onHandsFree: () => {
     handsFree = true
-    setView(recordingView())
+    if (!remoteFsm.isActive()) setView(recordingView())
   },
   onStop: () => {
-    busy = true // until the audio arrives and is processed
+    if (!SELFTEST_WAV && (remoteFsm.isActive() || getMicrophoneId() === PHONE_MIC_ID)) {
+      remoteFsm.requestStop()
+      return
+    }
+    busy = true
+    localRecordingLifecycle = 'recognizing'
     stoppedAt = Date.now()
     stopLivePreview(true)
     setView(processingView(mode))
     if (mutedByUs && getInteractionSounds()) {
-      // Stop capture immediately; play the stop cue once speakers are unmuted.
       bar.webContents.send(IPC.stopRecording, false)
       const unmuted = Promise.race([restoreAudio(), new Promise((r) => setTimeout(r, STOP_CUE_WAIT_MS))])
       void unmuted.then(() => bar.webContents.send(IPC.playStopCue))
@@ -1450,6 +1608,11 @@ const keyHandlers: DictationKeyHandlers = {
   },
   onCancelProcessing: cancelProcessing,
   onCancel: () => {
+    if (!SELFTEST_WAV && (remoteFsm.isActive() || getMicrophoneId() === PHONE_MIC_ID)) {
+      remoteFsm.requestCancel('pc_cancel')
+      return
+    }
+    localRecordingLifecycle = 'idle'
     cancelledJob = null
     stopLivePreview(false)
     abortBailianStream()
@@ -1470,7 +1633,7 @@ const keyHandlers: DictationKeyHandlers = {
   }
 }
 const keys = createDictationKeyMachine(getShortcuts, keyHandlers)
-const capture = createShortcutCapture(getShortcuts)
+const capture = createShortcutCapture(getShortcuts, () => getShortcutConfigV2().entries)
 
 function onBarAction(action: BarActionName): void {
   switch (action) {
@@ -2044,12 +2207,56 @@ function wireIpc(): void {
   ipcMain.handle(IPC.testBailian, async (_e, apiKey?: string, model?: BailianAsrModel) => {
     const key = apiKey?.trim() || getBailianKey()
     if (!key) return { ok: false, message: '请填写阿里云百炼 API key' }
+    const targetModel = model ?? getBailianModel()
     try {
-      await checkBailianKey(key, model ?? getBailianModel())
-      return { ok: true, message: '连接成功，实时语音识别可用' }
+      const timing = await checkBailianKey(key, targetModel)
+      return {
+        ok: true,
+        message: `连接成功（${targetModel}）· 握手 ${timing.connectMs} ms · 响应 ${timing.recognizeMs} ms`,
+        connectMs: timing.connectMs,
+        recognizeMs: timing.recognizeMs
+      }
     } catch (err) {
       return { ok: false, message: err instanceof ApiError ? err.message : String(err) }
     }
+  })
+  ipcMain.handle(IPC.testBailianRecognize, async (_e, pcm: Float32Array, apiKey?: string, model?: BailianAsrModel) => {
+    const key = apiKey?.trim() || getBailianKey()
+    if (!key) return { ok: false, message: '请先填写阿里云百炼 API key' }
+    if (!pcm || !pcm.length) return { ok: false, message: '测试音频为空，请先录制或上传有效语音' }
+    const targetModel = model ?? getBailianModel()
+    try {
+      const res = await testBailianRecognition(key, targetModel, pcm, {
+        vocabularyId: getCachedBailianVocabularyId(key, targetModel),
+        corpusTerms: isQwenRealtimeModel(targetModel) ? bailianCorpusTermsForCurrentSubject() : undefined
+      })
+      saveAsrUsageStats(
+        recordAsrUsage({
+          model: targetModel,
+          audioMs: res.audioMs,
+          connectMs: res.connectMs,
+          recognizeMs: res.recognizeMs
+        })
+      )
+      return {
+        ok: true,
+        message: `实测成功 · 连接 ${res.connectMs} ms · 识别 ${res.recognizeMs} ms`,
+        connectMs: res.connectMs,
+        recognizeMs: res.recognizeMs,
+        transcript: res.transcript || '（未检测到人声或结果为空）'
+      }
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : String(err)
+      saveAsrUsageStats(recordAsrUsage({ model: targetModel, audioMs: 0, error: msg }))
+      return { ok: false, message: msg }
+    }
+  })
+  ipcMain.handle(IPC.listBailianModels, () => BAILIAN_MODEL_CATALOG)
+  ipcMain.handle(IPC.getAsrUsageStats, () => getAsrUsageStats())
+  ipcMain.handle(IPC.resetAsrUsageStats, () => {
+    const fresh = resetAsrUsageStats()
+    saveAsrUsageStats(fresh)
+    return fresh
   })
   ipcMain.handle(IPC.testSiliconflow, async (_e, apiKey?: string) => {
     try {
@@ -2090,6 +2297,70 @@ function wireIpc(): void {
     if (/^https:\/\//.test(url)) return shell.openExternal(url)
   })
   registerHubIpc({ retry: retryFromHistory, capture, onDictionaryChanged: triggerBailianVocabSync })
+  ipcMain.handle(HUB.captureShortcutEntry, (_e, entryId?: string) => capture.startForEntry(entryId))
+  ipcMain.handle(HUB.getShortcutConfigV2, () => getShortcutConfigV2())
+  ipcMain.handle(HUB.saveShortcutConfigV2, (_e, cfg: ShortcutConfigV2) => {
+    const saved = saveShortcutConfigV2(cfg)
+    syncMouseHookEnabled(saved.mouseHookEnabled)
+    refreshTray()
+    notifyHub('settings')
+    return saved
+  })
+  ipcMain.handle(HUB.applyShortcutPreset, (_e, preset: 'recommended_mouse_alt' | 'default_keyboard') => {
+    const cur = getShortcutConfigV2()
+    const entries: ShortcutEntry[] =
+      preset === 'recommended_mouse_alt'
+        ? buildRecommendedMouseAltPreset(cur.defaultLongPressMs)
+        : buildDefaultEntriesFromLegacy(DEFAULT_BINDINGS, cur.defaultLongPressMs)
+    const saved = saveShortcutConfigV2({ ...cur, entries, mouseHookEnabled: true })
+    syncMouseHookEnabled(true)
+    refreshTray()
+    notifyHub('settings')
+    return saved
+  })
+  ipcMain.handle(HUB.getShortcutDiagnostics, (): ShortcutDiagnostics => {
+    const cfg = getShortcutConfigV2()
+    const kb = getKeyboardHookStatus()
+    const ms = getMouseHookStatus()
+    const lanSt = lanServer?.getStatus()
+    return {
+      keyboardHookActive: isMac ? Boolean(stopKeyHook) : kb.active,
+      keyboardHookInstalls: kb.installs,
+      keyboardHookError: kb.lastError,
+      mouseHookActive: ms.active,
+      mouseHookInstalls: ms.installs,
+      mouseHookError: ms.lastError,
+      lastTriggerAt,
+      lastTriggerLabel,
+      lastTriggerAction,
+      recordingState: currentRecordingLifecycleState(),
+      phoneConnected: Boolean(lanServer?.isPhoneConnected),
+      phoneDeviceName: lanSt?.connectedDevice?.name ?? null,
+      lastFailureReason: remoteFsm.lastFailureReason ?? lastShortcutFailure,
+      activeFrontApp: cachedFrontAppName,
+      bindingsSummary: cfg.entries.map((e) => ({
+        id: e.id,
+        action: e.action,
+        label: shortcutLabel(e.keys),
+        triggerMode: e.triggerMode,
+        enabled: e.enabled,
+        interceptOriginal: e.interceptOriginal
+      }))
+    }
+  })
+  ipcMain.handle(HUB.reinitInputHooks, () => {
+    keys.forceReset()
+    if (!isMac) {
+      const kbOk = reinstallKeyboardHook() || installKeyHook(true)
+      const wantMouse = getShortcutConfigV2().mouseHookEnabled
+      const msOk = wantMouse ? (reinstallMouseHook() || installMouseHook(true)) : true
+      return { ok: kbOk && msOk, message: kbOk && msOk ? '键盘与鼠标全局钩子已重新初始化' : '部分钩子重建失败，请检查权限或重试' }
+    }
+    return { ok: Boolean(stopKeyHook), message: stopKeyHook ? '快捷键监听正常' : '请检查辅助功能权限' }
+  })
+  ipcMain.on(HUB.setMouseTestMode, (_e, enabled: boolean) => {
+    mouseTestMode = Boolean(enabled)
+  })
   ipcMain.handle(HUB.updateState, () => getUpdateState())
   ipcMain.handle(HUB.updateCheck, () => checkForUpdates())
   ipcMain.handle(HUB.updateInstall, () => installUpdate())
@@ -2107,17 +2378,20 @@ const usesFn = () => Object.values(getShortcuts()).some((keys) => keys.includes(
 // ---------- global key hook ----------
 
 let stopKeyHook: (() => void) | null = null
+let stopMouseHook: (() => void) | null = null
 let escClosedCard = false
-let userKeySeq = 0 // increments on every physical key press (injected Ctrl+V is ignored by the hook)
+let userKeySeq = 0
 
 function onKey(vk: number, down: boolean): boolean {
   if (down) {
     userKeySeq++
-    noteKey() // auto-learn reads the box it watches again
+    noteKey()
   }
-  // While the settings page records a shortcut, keys go to it instead of dictation.
+  if (mouseTestMode && isMouseKey(vk)) {
+    getHub()?.webContents.send(HUB.mouseTestEvent, { vk, name: keyName(vk), down, at: Date.now() })
+    return true
+  }
   if (capture.active) return capture.key(vk, down)
-  // Esc closes the answer card (and only that: the app underneath never sees it).
   if (vk === VK.Escape && keys.phase === 'idle') {
     if (down && isCardVisible()) {
       closeAnswerCard()
@@ -2133,11 +2407,33 @@ function onKey(vk: number, down: boolean): boolean {
 
 function installKeyHook(logFailure = true): boolean {
   try {
+    stopKeyHook?.()
     stopKeyHook = platform.startKeyboardHook(onKey)
     return true
   } catch (err) {
     if (logFailure) console.error('keyboard hook failed', err)
     return false
+  }
+}
+
+function installMouseHook(logFailure = true): boolean {
+  if (!platform.startMouseHook) return true
+  try {
+    stopMouseHook?.()
+    stopMouseHook = platform.startMouseHook(onKey)
+    return true
+  } catch (err) {
+    if (logFailure) console.error('mouse hook failed', err)
+    return false
+  }
+}
+
+function syncMouseHookEnabled(enabled: boolean): void {
+  if (enabled) {
+    if (!stopMouseHook) installMouseHook(true)
+  } else {
+    stopMouseHook?.()
+    stopMouseHook = null
   }
 }
 
@@ -2528,6 +2824,7 @@ function startLanBridge(): void {
         mode = 'dictate'
         handsFree = true
         phoneSessionId = msg.sessionId
+        remoteFsm.onPhoneAudioStarted(msg.sessionId, msg.triggerId)
         phoneStartedAt = Date.now()
         phoneFirstCaptionMs = null
         recordStartedAt = phoneStartedAt
@@ -2589,6 +2886,7 @@ function startLanBridge(): void {
         phoneFirstCaptionMs = null
 
         busy = true
+        remoteFsm.onRecognizing(sid)
         stopLivePreview(true)
         const jobLive = lastLive
         lastLive = null
@@ -2645,6 +2943,7 @@ function startLanBridge(): void {
 
           const preparedPaste = preparePaste()
           const tRef = performance.now()
+          remoteFsm.onPolishing()
           const dictRes = await refineDictation(job, rec, finished.refine, 'phone_mic')
           const out = dictRes.out
           const refineMs = performance.now() - tRef
@@ -2758,6 +3057,7 @@ function startLanBridge(): void {
         } finally {
           busy = false
           activeInputSource = 'local'
+          remoteFsm.onCompleted()
         }
       },
       onAudioCancel: (_sid, purpose, reason) => {
@@ -2768,6 +3068,7 @@ function startLanBridge(): void {
         phoneSessionId = null
         phoneTargetFocus = null
         phoneFirstCaptionMs = null
+        remoteFsm.onPhoneCancelledOrDisconnected(reason)
         stopLivePreview(false)
         abortBailianStream()
         void restoreAudio()
@@ -2786,6 +3087,7 @@ function startLanBridge(): void {
         phoneSessionId = null
         phoneTargetFocus = null
         phoneFirstCaptionMs = null
+        remoteFsm.onPhoneCancelledOrDisconnected('手机连接中断')
         stopLivePreview(false)
         abortBailianStream()
         void restoreAudio()
@@ -2922,6 +3224,12 @@ function startLanBridge(): void {
       },
       onPhoneConnectedChanged: (connected) => {
         universalClipboard?.onConnectionChanged(connected)
+        if (!connected && remoteFsm.isActive()) {
+          remoteFsm.onPhoneCancelledOrDisconnected('手机连接已断开')
+        }
+      },
+      onRemoteAck: (ack) => {
+        remoteFsm.onPhoneAck(ack)
       },
       onDictSyncReceived: (incomingRules) => {
         const valid: SubjectDictRule[] = (Array.isArray(incomingRules) ? incomingRules : [])
@@ -2974,6 +3282,10 @@ app.on('before-quit', (e) => {
   e.preventDefault() // give speakers, LAN server and clipboard back before leaving
   quitCleanupDone = true
   const tasks: Promise<unknown>[] = []
+  stopMouseHook?.()
+  stopMouseHook = null
+  stopKeyHook?.()
+  stopKeyHook = null
   universalClipboard?.stop()
   universalClipboard = null
   if (lanServer) {
@@ -2996,6 +3308,7 @@ app.whenReady().then(() => {
   session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(permission === 'media'))
   nativeTheme.themeSource = getAppearance()
   openStore()
+  hydrateAsrUsageStats(getAsrUsageStatsSaved())
   hydrateBailianVocabularyCache(getBailianVocab())
   triggerBailianVocabSync()
   setInterval(() => void pruneHistory().then(() => notifyHub('history')), PRUNE_EVERY_MS)
@@ -3077,10 +3390,21 @@ app.whenReady().then(() => {
   }
 
   if (isMac) watchMacAccess()
-  else if (!installKeyHook())
-    bar.webContents.once('did-finish-load', () =>
-      showAlert({ id: 'hook', title: '快捷键不可用', description: '无法安装全局键盘监听，请重启 Saydra。' })
-    )
+  else {
+    if (!installKeyHook())
+      bar.webContents.once('did-finish-load', () =>
+        showAlert({ id: 'hook', title: '快捷键不可用', description: '无法安装全局键盘监听，请重启 Saydra。' })
+      )
+    syncMouseHookEnabled(getShortcutConfigV2().mouseHookEnabled)
+    setInterval(() => {
+      void platform
+        .frontApp()
+        .then((f) => {
+          cachedFrontAppName = f?.appName ?? null
+        })
+        .catch(() => {})
+    }, 900)
+  }
   setInterval(() => keys.timeout(), 1000)
   if (setupProblem()) openHub('welcome')
   else if (isMac && !systemPreferences.isTrustedAccessibilityClient(false)) openHub('permissions')

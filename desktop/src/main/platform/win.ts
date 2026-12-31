@@ -5,6 +5,7 @@ import { basename } from 'node:path'
 import type { Platform } from '.'
 import { winNotText } from '../paste-check'
 import { startKeyboardHook } from './win-keyboard'
+import { startMouseHook } from './win-mouse'
 
 const require = createRequire(import.meta.url)
 
@@ -56,6 +57,7 @@ function clickWithoutFocus(handle: Buffer): void {
 
 export const win: Platform = {
   startKeyboardHook,
+  startMouseHook,
   pressCopy: () => ctrlTap('C'),
   pressPaste: () => ctrlTap('V'),
   copyInterrupts: (appName) => TERMINALS.test(appName),

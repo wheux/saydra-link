@@ -15,7 +15,9 @@ import type {
 } from '../shared/hub'
 import type {
   AnswerPayload,
+  AsrUsageStats,
   BailianAsrModel,
+  BailianModelMeta,
   BarActionName,
   RefineProvider,
   TryRefineResult,
@@ -28,6 +30,7 @@ import type {
   TestResult,
   VoiceStats
 } from '../shared/types'
+import type { ShortcutConfigV2, ShortcutDiagnostics } from '../shared/keys'
 
 import type {
   ActivePairingSession,
@@ -85,6 +88,10 @@ declare global {
       testConnection(apiKey?: string): Promise<TestResult>
       testCustom(baseUrl: string, apiKey?: string, serviceId?: string): Promise<TestResult>
       testBailian(apiKey?: string, model?: BailianAsrModel): Promise<TestResult>
+      testBailianRecognize(pcm: Float32Array, apiKey?: string, model?: BailianAsrModel): Promise<TestResult>
+      listBailianModels(): Promise<BailianModelMeta[]>
+      getAsrUsageStats(): Promise<AsrUsageStats>
+      resetAsrUsageStats(): Promise<AsrUsageStats>
       testSiliconflow(apiKey?: string): Promise<TestResult>
       tryRefine(provider: RefineProvider, serviceId?: string): Promise<TryRefineResult>
       openExternal(url: string): Promise<void>
@@ -107,7 +114,15 @@ declare global {
       openDataDir(): Promise<void>
       copyDiagnostics(): Promise<void>
       captureShortcut(target: ShortcutTarget): Promise<CaptureResult>
+      captureShortcutEntry(entryId?: string): Promise<CaptureResult>
       cancelCapture(): Promise<void>
+      getShortcutConfigV2(): Promise<ShortcutConfigV2>
+      saveShortcutConfigV2(cfg: ShortcutConfigV2): Promise<ShortcutConfigV2>
+      applyShortcutPreset(preset: 'recommended_mouse_alt' | 'default_keyboard'): Promise<ShortcutConfigV2>
+      getShortcutDiagnostics(): Promise<ShortcutDiagnostics>
+      reinitInputHooks(): Promise<Result>
+      setMouseTestMode(enabled: boolean): void
+      onMouseTestEvent(cb: (ev: { vk: number; name: string; down: boolean; at: number }) => void): void
       permissions(): Promise<MacPermissions | null>
       grantPermission(kind: MacPermission): Promise<void>
       relaunch(): Promise<void>

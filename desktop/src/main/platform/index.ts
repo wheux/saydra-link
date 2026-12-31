@@ -17,6 +17,8 @@ export interface FrontApp {
 export interface Platform {
   // Global key hook that can swallow keys. Throws when it cannot be installed.
   startKeyboardHook(listener: KeyListener): () => void
+  // Global mouse side/middle button hook (Windows WH_MOUSE_LL). Returns cleanup fn.
+  startMouseHook?(listener: KeyListener): () => void
   // Ctrl+C / Ctrl+V on Windows, ⌘C / ⌘V on macOS, to the app in front.
   pressCopy(): void
   pressPaste(): void

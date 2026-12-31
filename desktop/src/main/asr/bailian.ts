@@ -1,20 +1,81 @@
-// Alibaba Cloud Bailian (阿里云百炼 / DashScope) real-time streaming ASR over WebSocket.
-// Supports `fun-asr-realtime` (default) and `paraformer-realtime-v2`, streaming 16 kHz
-// mono 16-bit PCM while the user talks so post-stop latency stays ~0.2–0.5 s.
-// No Electron imports, so offline unit tests run directly in Node.
+// 阿里云百炼（DashScope / Model Studio）实时流式语音识别引擎（可扩展多协议架构）：
+// 1. qwen3-asr-flash-realtime：采用官方 OpenAI-Realtime 兼容 WebSocket 协议
+//    (wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime)
+//    - 握手携带 Authorization: Bearer <key> 与 OpenAI-Beta: realtime=v1
+//    - 发送 session.update（含 input_audio_format=pcm, sample_rate=16000, corpus.text 动态热词上下文）
+//    - 持续发送 Base64 PCM16 帧（input_audio_buffer.append）
+//    - 实时解析 conversation.item.input_audio_transcription.text (text + stash) 与 .completed (transcript)
+//    - 停止时发送 input_audio_buffer.commit + session.finish 并等待 session.finished 完整尾句确认
+// 2. fun-asr-realtime / paraformer-realtime-v2：保留原 DashScope Inference 双工协议
+//    (wss://dashscope.aliyuncs.com/api-ws/v1/inference) 与专属热词表 API。
+// 无 Electron 强依赖，可直接运行 Node 自动化测试。
 import { createHash, randomUUID } from 'node:crypto'
-import type { BailianAsrModel } from '../../shared/types'
+import type { AsrUsageStats, BailianAsrModel, BailianModelMeta } from '../../shared/types'
 import { ApiError, apiRequest, type Endpoint } from '../llm'
 
 export const BAILIAN_WS_URL = 'wss://dashscope.aliyuncs.com/api-ws/v1/inference'
+export const BAILIAN_REALTIME_WS_BASE = 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime'
 export const BAILIAN_COMPAT_BASE = 'https://dashscope.aliyuncs.com/compatible-mode/v1'
 export const BAILIAN_CUSTOMIZATION_BASE = 'https://dashscope.aliyuncs.com/api/v1/services/audio/asr'
 export const DEFAULT_BAILIAN_MODEL: BailianAsrModel = 'fun-asr-realtime'
 
+/**
+ * 可扩展百炼实时 ASR 模型目录：后续新增云端模型只需在此注册元信息与协议适配器。
+ */
+export const BAILIAN_MODEL_CATALOG: readonly BailianModelMeta[] = Object.freeze([
+  {
+    id: 'qwen3-asr-flash-realtime',
+    label: 'Qwen3-ASR Flash 实时（千问实时识别）',
+    protocol: 'qwen-realtime',
+    supportsRealtime: true,
+    supportsMixedZhEn: true,
+    supportsPunctuation: true,
+    hotwordMethod: 'corpus_context',
+    hotwordDesc: '通过 Realtime session.update 的 corpus.text 动态注入学科与个人词典上下文',
+    description: '通义千问新一代实时流式语音识别，中英混合与标点表现优异，采用官方 Realtime WebSocket 协议，支持边说边出字幕与动态修正。',
+    recommended: true
+  },
+  {
+    id: 'fun-asr-realtime',
+    label: 'Fun-ASR 实时',
+    protocol: 'dashscope-inference',
+    supportsRealtime: true,
+    supportsMixedZhEn: true,
+    supportsPunctuation: true,
+    hotwordMethod: 'dashscope_vocabulary',
+    hotwordDesc: '通过 DashScope 专属热词表 API（vocabulary_id）生效',
+    description: '百炼经典低延迟实时语音识别模型，支持预编译专属热词表与实时流式断句。'
+  },
+  {
+    id: 'paraformer-realtime-v2',
+    label: 'Paraformer v2 实时',
+    protocol: 'dashscope-inference',
+    supportsRealtime: true,
+    supportsMixedZhEn: true,
+    supportsPunctuation: true,
+    hotwordMethod: 'dashscope_vocabulary',
+    hotwordDesc: '通过 DashScope 专属热词表 API（vocabulary_id）生效',
+    description: '成熟稳定的多语种实时识别模型，支持中英混说与专属热词表动态更新。'
+  }
+])
+
+export function getBailianModelMeta(model: BailianAsrModel): BailianModelMeta {
+  return BAILIAN_MODEL_CATALOG.find((m) => m.id === model) ?? BAILIAN_MODEL_CATALOG[0]
+}
+
+export function isQwenRealtimeModel(model: BailianAsrModel): boolean {
+  return getBailianModelMeta(model).protocol === 'qwen-realtime'
+}
+
+export function buildQwenRealtimeWsUrl(model: BailianAsrModel = 'qwen3-asr-flash-realtime'): string {
+  return `${BAILIAN_REALTIME_WS_BASE}?model=${encodeURIComponent(model)}`
+}
+
 const CONNECT_TIMEOUT_MS = 8_000
-const FINISH_TIMEOUT_MS = 10_000
-const MAX_PENDING_BYTES = 16_000 * 2 * 30 // cap pre-connect buffer at 30 s (~960 KB)
-const RETRY_CHUNK_SAMPLES = 3_200 // 200 ms per frame when replaying saved audio
+const FINISH_TIMEOUT_MS = 12_000
+const MAX_PENDING_BYTES = 16_000 * 2 * 30 // 预连接缓存上限 30 秒 (~960 KB)
+const RETRY_CHUNK_SAMPLES = 3_200 // 200 ms / 帧
+const QWEN_CHUNK_BYTES = 3_200 // 100 ms @ 16kHz PCM16 Mono
 const MAX_HOTWORDS = 500
 const MAX_HOTWORD_LEN = 20
 
@@ -30,7 +91,7 @@ export const bailianCustomizationEndpoint = (apiKey: string): Endpoint => ({
   apiKey
 })
 
-// Minimal WebSocket shape so tests can inject a mock without network I/O.
+// 最小 WebSocket 接口抽象，支持离线单元测试注入 Mock Socket
 export interface WsLike {
   send(data: string | Uint8Array): void
   close(code?: number, reason?: string): void
@@ -47,7 +108,7 @@ type NodeWebSocketCtor = new (url: string, init: { headers: Record<string, strin
 const defaultSocketFactory: SocketFactory = (url, headers) =>
   new (WebSocket as unknown as NodeWebSocketCtor)(url, { headers })
 
-// Convert 16 kHz mono Float32Array (-1..1) into little-endian signed 16-bit PCM bytes.
+/** 16 kHz Mono Float32 (-1..1) 转 Little-Endian 有符号 16-bit PCM 字节 */
 export function floatToInt16Pcm(samples: Float32Array): Uint8Array {
   const out = new Int16Array(samples.length)
   for (let i = 0; i < samples.length; i++) {
@@ -57,8 +118,7 @@ export function floatToInt16Pcm(samples: Float32Array): Uint8Array {
   return new Uint8Array(out.buffer, out.byteOffset, out.byteLength)
 }
 
-// Join finalized DashScope sentences: Chinese sentences already carry punctuation,
-// while adjacent Latin/digit tokens need a space between them.
+/** 拼接多段已确认识别文本：中文自带标点直接拼接，相邻英文/数字补空格 */
 export function joinBailianSentences(parts: string[]): string {
   return parts
     .map((p) => p.trim())
@@ -69,20 +129,521 @@ export function joinBailianSentences(parts: string[]): string {
 export function mapBailianError(code?: string, message?: string): ApiError {
   const c = (code ?? '').toLowerCase()
   const detail = message || code || '实时识别失败'
-  if (/invalid.?api.?key|unauthorized|access.?denied|forbidden|auth/.test(c)) {
+  if (/invalid.?api.?key|unauthorized|access.?denied|forbidden|auth|authentication/.test(c)) {
     return new ApiError(`阿里云百炼 API key 无效或无权访问（${detail}）`, 'auth', '阿里云百炼')
   }
-  if (/arrearage|quota|throttl|rate.?limit|limit.?exceeded/.test(c)) {
-    const msg = /arrearage/.test(c)
+  if (/arrearage|quota|throttl|rate.?limit|limit.?exceeded|insufficient/.test(c)) {
+    const msg = /arrearage|insufficient/.test(c)
       ? '阿里云百炼账户余额不足或免费额度已用完'
       : `阿里云百炼请求受限（${detail}）`
     return new ApiError(msg, 'rate_limit', '阿里云百炼')
+  }
+  if (/model.?not.?found|invalid.?model|not.?supported/.test(c)) {
+    return new ApiError(`阿里云百炼模型不可用或未开通权限（${detail}）`, 'auth', '阿里云百炼')
   }
   if (/timeout/.test(c)) {
     return new ApiError('阿里云百炼实时识别超时', 'timeout', '阿里云百炼')
   }
   return new ApiError(`阿里云百炼识别失败：${detail}`, 'server', '阿里云百炼')
 }
+
+export interface BailianStreamOptions {
+  apiKey: string
+  model?: BailianAsrModel
+  vocabularyId?: string
+  /** 供 qwen3-asr-flash-realtime 注入的动态上下文热词列表（学科词库 + 个人词典） */
+  corpusTerms?: readonly string[]
+  /** 是否开启服务端 VAD（默认 true 以支持长语音自动分段；结束时仍会 commit/finish 保证尾句完整） */
+  useServerVad?: boolean
+  onText?: (settled: string[], tail: string) => void
+  connectTimeoutMs?: number
+  maxPendingBytes?: number
+  createSocket?: SocketFactory
+}
+
+export interface BailianStreamMetrics {
+  connectMs: number | null
+  recognizeMs: number | null
+  audioMs: number
+  model: BailianAsrModel
+}
+
+export interface BailianStream {
+  push(chunk: Float32Array): void
+  finish(timeoutMs?: number): Promise<string>
+  abort(): void
+  getMetrics(): BailianStreamMetrics
+}
+
+// ---------- 运行期统计（内存中累加，可配合 settings 持久化） ----------
+
+let runtimeUsage: AsrUsageStats = {
+  totalSessions: 0,
+  totalAudioMs: 0,
+  lastConnectMs: null,
+  lastRecognizeMs: null,
+  lastModel: '',
+  lastError: null,
+  updatedAt: 0
+}
+
+export function hydrateAsrUsageStats(saved: AsrUsageStats | null): void {
+  if (saved) runtimeUsage = { ...saved }
+}
+
+export function getAsrUsageStats(): AsrUsageStats {
+  return { ...runtimeUsage }
+}
+
+export function resetAsrUsageStats(): AsrUsageStats {
+  runtimeUsage = {
+    totalSessions: 0,
+    totalAudioMs: 0,
+    lastConnectMs: null,
+    lastRecognizeMs: null,
+    lastModel: '',
+    lastError: null,
+    updatedAt: Date.now()
+  }
+  return { ...runtimeUsage }
+}
+
+export function recordAsrUsage(entry: {
+  model: string
+  audioMs: number
+  connectMs?: number | null
+  recognizeMs?: number | null
+  error?: string | null
+}): AsrUsageStats {
+  runtimeUsage = {
+    totalSessions: runtimeUsage.totalSessions + 1,
+    totalAudioMs: runtimeUsage.totalAudioMs + Math.max(0, Math.round(entry.audioMs)),
+    lastConnectMs: entry.connectMs !== undefined ? entry.connectMs : runtimeUsage.lastConnectMs,
+    lastRecognizeMs: entry.recognizeMs !== undefined ? entry.recognizeMs : runtimeUsage.lastRecognizeMs,
+    lastModel: entry.model,
+    lastError: entry.error ?? null,
+    updatedAt: Date.now()
+  }
+  return { ...runtimeUsage }
+}
+
+// ---------- 协议 1：Qwen3-ASR-Flash-Realtime 官方 OpenAI-Realtime 兼容协议 ----------
+
+interface QwenRealtimeEvent {
+  type?: string
+  event_id?: string
+  item_id?: string
+  text?: string
+  stash?: string
+  transcript?: string
+  delta?: string
+  error?: {
+    code?: string
+    type?: string
+    message?: string
+  }
+}
+
+/** 构造注入给 Qwen3-ASR corpus.text 的上下文文本（严控字数，防词表污染正文） */
+export function buildQwenCorpusText(terms?: readonly string[]): string {
+  if (!terms?.length) return ''
+  const seen = new Set<string>()
+  const picked: string[] = []
+  let chars = 0
+  for (const raw of terms) {
+    const clean = raw.trim()
+    if (!clean || clean.length > 24) continue
+    const key = clean.toLowerCase()
+    if (seen.has(key)) continue
+    if (chars + clean.length + 1 > 1200) break
+    seen.add(key)
+    picked.push(clean)
+    chars += clean.length + 1
+    if (picked.length >= 120) break
+  }
+  return picked.join('、')
+}
+
+export function createQwenRealtimeStream(opts: BailianStreamOptions): BailianStream {
+  const model: BailianAsrModel = opts.model ?? 'qwen3-asr-flash-realtime'
+  const createSocket = opts.createSocket ?? defaultSocketFactory
+  const connectTimeoutMs = opts.connectTimeoutMs ?? CONNECT_TIMEOUT_MS
+  const maxPendingBytes = opts.maxPendingBytes ?? MAX_PENDING_BYTES
+  const useServerVad = opts.useServerVad !== false
+
+  let state: 'connecting' | 'configuring' | 'ready' | 'finishing' | 'done' | 'failed' | 'aborted' = 'connecting'
+  let finishRequested = false
+  let pending: Uint8Array[] = []
+  let pendingBytes = 0
+  let totalAudioBytes = 0
+  let hasUncommittedAudio = false
+
+  // 按 item_id 有序去重存储已定稿句子，防止服务端重推或 VAD 多段导致重复上屏
+  const settledOrder: string[] = []
+  const settledMap = new Map<string, string>()
+  let synthCounter = 0
+  let activeItemId = ''
+  let activeStableText = ''
+  let activeStashText = ''
+  let lastShown = ''
+
+  const startedAt = performance.now()
+  let connectMs: number | null = null
+  let finishStartedAt = 0
+  let recognizeMs: number | null = null
+
+  let connectTimer: ReturnType<typeof setTimeout> | undefined
+  let finishTimer: ReturnType<typeof setTimeout> | undefined
+  let sessionConfigFallbackTimer: ReturnType<typeof setTimeout> | undefined
+  let failure: ApiError | null = null
+  let finalText = ''
+  let finishResolve: ((text: string) => void) | null = null
+  let finishReject: ((err: ApiError) => void) | null = null
+  let ws: WsLike | null = null
+
+  const clearTimers = () => {
+    clearTimeout(connectTimer)
+    clearTimeout(finishTimer)
+    clearTimeout(sessionConfigFallbackTimer)
+    connectTimer = finishTimer = sessionConfigFallbackTimer = undefined
+  }
+
+  const settledList = (): string[] => settledOrder.map((id) => settledMap.get(id) ?? '').filter(Boolean)
+
+  const currentTail = (): string => {
+    // 若当前活跃 item 已经定稿入 settledMap，则不再重复展示为 tail
+    if (activeItemId && settledMap.has(activeItemId)) return ''
+    return (activeStableText + activeStashText).trim()
+  }
+
+  const emitText = () => {
+    if (!opts.onText) return
+    const list = settledList()
+    const tail = currentTail()
+    const key = `${list.join('\u0000')}\n${tail}`
+    if (key === lastShown) return
+    lastShown = key
+    opts.onText(list, tail)
+  }
+
+  const closeQuietly = () => {
+    const sock = ws
+    ws = null
+    if (!sock) return
+    try {
+      sock.close(1000)
+    } catch {}
+  }
+
+  const fail = (err: ApiError) => {
+    if (state === 'done' || state === 'failed' || state === 'aborted') return
+    state = 'failed'
+    failure = err
+    pending = []
+    pendingBytes = 0
+    clearTimers()
+    closeQuietly()
+    const rej = finishReject
+    finishResolve = finishReject = null
+    rej?.(err)
+  }
+
+  const complete = () => {
+    if (state === 'done' || state === 'failed' || state === 'aborted') return
+    state = 'done'
+    if (finishStartedAt > 0) recognizeMs = Math.round(performance.now() - finishStartedAt)
+    clearTimers()
+    const parts = settledList()
+    const leftover = currentTail()
+    if (leftover && !parts.includes(leftover)) parts.push(leftover)
+    finalText = joinBailianSentences(parts)
+    closeQuietly()
+    const res = finishResolve
+    finishResolve = finishReject = null
+    res?.(finalText)
+  }
+
+  const sendAudioBytes = (bytes: Uint8Array): boolean => {
+    if (!ws) return false
+    for (let off = 0; off < bytes.byteLength; off += QWEN_CHUNK_BYTES) {
+      const slice = bytes.subarray(off, Math.min(bytes.byteLength, off + QWEN_CHUNK_BYTES))
+      const b64 = Buffer.from(slice.buffer, slice.byteOffset, slice.byteLength).toString('base64')
+      try {
+        ws.send(
+          JSON.stringify({
+            event_id: `evt_${randomUUID().slice(0, 12)}`,
+            type: 'input_audio_buffer.append',
+            audio: b64
+          })
+        )
+        hasUncommittedAudio = true
+      } catch {
+        fail(new ApiError('向千问实时识别发送音频帧失败', 'network', '阿里云百炼'))
+        return false
+      }
+    }
+    return true
+  }
+
+  const sendFinishSequence = () => {
+    if (!ws || state !== 'ready') return
+    state = 'finishing'
+    try {
+      // 手动模式（turn_detection=null）或存在未提交尾帧时先显式 commit，再发 session.finish 确保尾句不丢
+      if (!useServerVad && hasUncommittedAudio) {
+        ws.send(
+          JSON.stringify({
+            event_id: `evt_${randomUUID().slice(0, 12)}`,
+            type: 'input_audio_buffer.commit'
+          })
+        )
+      }
+      ws.send(
+        JSON.stringify({
+          event_id: `evt_${randomUUID().slice(0, 12)}`,
+          type: 'session.finish'
+        })
+      )
+    } catch {
+      fail(new ApiError('发送千问实时识别结束指令失败', 'network', '阿里云百炼'))
+    }
+  }
+
+  const markReadyAndFlush = () => {
+    if (state !== 'configuring' && state !== 'connecting') return
+    clearTimeout(connectTimer)
+    clearTimeout(sessionConfigFallbackTimer)
+    connectTimer = sessionConfigFallbackTimer = undefined
+    if (connectMs === null) connectMs = Math.round(performance.now() - startedAt)
+    state = 'ready'
+    for (const chunk of pending) {
+      if (!sendAudioBytes(chunk)) return
+    }
+    pending = []
+    pendingBytes = 0
+    if (finishRequested) sendFinishSequence()
+  }
+
+  let sessionUpdateSent = false
+  const sendSessionUpdate = () => {
+    if (!ws || sessionUpdateSent || state === 'failed' || state === 'aborted' || state === 'done') return
+    sessionUpdateSent = true
+    state = 'configuring'
+    const corpusText = buildQwenCorpusText(opts.corpusTerms)
+    const transcriptionCfg: Record<string, unknown> = {
+      language: 'zh'
+    }
+    if (corpusText) {
+      transcriptionCfg.corpus = { text: corpusText }
+    }
+    const payload = {
+      event_id: `evt_${randomUUID().slice(0, 12)}`,
+      type: 'session.update',
+      session: {
+        modalities: ['text'],
+        input_audio_format: 'pcm',
+        sample_rate: 16_000,
+        input_audio_transcription: transcriptionCfg,
+        turn_detection: useServerVad
+          ? {
+              type: 'server_vad',
+              threshold: 0.2,
+              silence_duration_ms: 800
+            }
+          : null
+      }
+    }
+    try {
+      ws.send(JSON.stringify(payload))
+    } catch {
+      fail(new ApiError('发送千问实时会话配置失败', 'network', '阿里云百炼'))
+      return
+    }
+    // 防御个别兼容网关不回传 session.updated：1.2s 后自动进入就绪态
+    sessionConfigFallbackTimer = setTimeout(() => {
+      if (state === 'configuring') markReadyAndFlush()
+    }, 1_200)
+  }
+
+  const startConnect = () => {
+    connectTimer = setTimeout(() => {
+      fail(new ApiError('连接阿里云百炼千问实时识别超时', 'timeout', '阿里云百炼'))
+    }, connectTimeoutMs)
+
+    try {
+      ws = createSocket(buildQwenRealtimeWsUrl(model), {
+        Authorization: `Bearer ${opts.apiKey}`,
+        'OpenAI-Beta': 'realtime=v1'
+      })
+    } catch (err) {
+      fail(new ApiError(`创建千问实时连接失败：${(err as Error).message || String(err)}`, 'network', '阿里云百炼'))
+      return
+    }
+
+    let opened = false
+    ws.addEventListener('open', () => {
+      if (state !== 'connecting' || !ws) return
+      opened = true
+      connectMs = Math.round(performance.now() - startedAt)
+      // 建连后立即下发 session.update（若服务端随后发 session.created 不会重复发）
+      sendSessionUpdate()
+    })
+
+    ws.addEventListener('message', (ev) => {
+      if (state === 'done' || state === 'failed' || state === 'aborted') return
+      let msg: QwenRealtimeEvent
+      try {
+        msg = JSON.parse(String(ev.data)) as QwenRealtimeEvent
+      } catch {
+        return
+      }
+      const type = String(msg.type ?? '')
+      if (type === 'session.created') {
+        if (!sessionUpdateSent) sendSessionUpdate()
+        return
+      }
+      if (type === 'session.updated') {
+        markReadyAndFlush()
+        return
+      }
+      // 实时流式中间结果：包含已相对稳定的 text 与待定动态修正 stash
+      if (
+        type === 'conversation.item.input_audio_transcription.text' ||
+        type === 'conversation.item.input_audio_transcription.delta'
+      ) {
+        const itemId = msg.item_id || activeItemId || `item_${++synthCounter}`
+        if (itemId !== activeItemId && activeItemId && !settledMap.has(activeItemId)) {
+          const prev = (activeStableText + activeStashText).trim()
+          if (prev) {
+            settledOrder.push(activeItemId)
+            settledMap.set(activeItemId, prev)
+          }
+          activeStableText = ''
+          activeStashText = ''
+        }
+        activeItemId = itemId
+        if (type === 'conversation.item.input_audio_transcription.delta') {
+          activeStableText += String(msg.delta ?? '')
+          activeStashText = ''
+        } else {
+          activeStableText = String(msg.text ?? '')
+          activeStashText = String(msg.stash ?? '')
+        }
+        emitText()
+        return
+      }
+      // 单句/整段最终确认结果
+      if (type === 'conversation.item.input_audio_transcription.completed') {
+        const itemId = msg.item_id || activeItemId || `item_${++synthCounter}`
+        const finalized = String(msg.transcript ?? msg.text ?? '').trim()
+        if (finalized) {
+          if (!settledMap.has(itemId)) settledOrder.push(itemId)
+          settledMap.set(itemId, finalized)
+        }
+        if (itemId === activeItemId) {
+          activeStableText = ''
+          activeStashText = ''
+        }
+        emitText()
+        return
+      }
+      if (type === 'conversation.item.input_audio_transcription.failed') {
+        fail(mapBailianError(msg.error?.code || msg.error?.type, msg.error?.message || '千问实时转写失败'))
+        return
+      }
+      if (type === 'session.finished') {
+        complete()
+        return
+      }
+      if (type === 'error') {
+        fail(mapBailianError(msg.error?.code || msg.error?.type, msg.error?.message))
+      }
+    })
+
+    ws.addEventListener('error', (ev) => {
+      const detail = ev.message || ev.error?.message || ''
+      fail(
+        new ApiError(
+          opened ? `千问实时识别连接中断${detail ? `（${detail}）` : ''}` : '无法连接千问实时识别，请检查网络或百炼 API key',
+          'network',
+          '阿里云百炼'
+        )
+      )
+    })
+
+    ws.addEventListener('close', (ev) => {
+      if (state === 'done' || state === 'failed' || state === 'aborted') return
+      // 若已发出 session.finish 且服务端以正常码 1000 关闭，视为正常结束（避免丢尾句）
+      if (state === 'finishing' && (ev.code === 1000 || ev.code === 1005)) {
+        complete()
+        return
+      }
+      fail(
+        new ApiError(
+          `千问实时识别连接提前关闭（${ev.code ?? 0}${ev.reason ? `: ${ev.reason}` : ''}）`,
+          'network',
+          '阿里云百炼'
+        )
+      )
+    })
+  }
+
+  startConnect()
+
+  return {
+    push(chunk) {
+      if (!chunk.length || state === 'finishing' || state === 'done' || state === 'failed' || state === 'aborted') return
+      const bytes = floatToInt16Pcm(chunk)
+      totalAudioBytes += bytes.byteLength
+      if (state === 'connecting' || state === 'configuring') {
+        if (pendingBytes + bytes.byteLength <= maxPendingBytes) {
+          pending.push(bytes)
+          pendingBytes += bytes.byteLength
+        }
+        return
+      }
+      if (state === 'ready' && ws) {
+        sendAudioBytes(bytes)
+      }
+    },
+    finish(timeoutMs = FINISH_TIMEOUT_MS) {
+      if (state === 'done') return Promise.resolve(finalText)
+      if (state === 'failed') return Promise.reject(failure ?? new ApiError('千问实时识别失败', 'network', '阿里云百炼'))
+      if (state === 'aborted') return Promise.reject(new ApiError('千问实时识别已取消', 'network', '阿里云百炼'))
+      finishRequested = true
+      finishStartedAt = performance.now()
+      return new Promise<string>((resolve, reject) => {
+        finishResolve = resolve
+        finishReject = reject
+        finishTimer = setTimeout(() => {
+          fail(new ApiError('等待千问实时识别最终结果超时', 'timeout', '阿里云百炼'))
+        }, timeoutMs)
+        if (state === 'ready') sendFinishSequence()
+      })
+    },
+    abort() {
+      if (state === 'done' || state === 'aborted') return
+      state = 'aborted'
+      pending = []
+      pendingBytes = 0
+      clearTimers()
+      closeQuietly()
+      const rej = finishReject
+      finishResolve = finishReject = null
+      rej?.(new ApiError('千问实时识别已取消', 'network', '阿里云百炼'))
+    },
+    getMetrics() {
+      return {
+        connectMs,
+        recognizeMs,
+        audioMs: Math.round((totalAudioBytes / 32_000) * 1000),
+        model
+      }
+    }
+  }
+}
+
+// ---------- 协议 2：DashScope Inference 双工协议（Fun-ASR / Paraformer） ----------
 
 interface DashScopeMessage {
   header?: {
@@ -104,23 +665,7 @@ interface DashScopeMessage {
   }
 }
 
-export interface BailianStreamOptions {
-  apiKey: string
-  model?: BailianAsrModel
-  vocabularyId?: string
-  onText?: (settled: string[], tail: string) => void
-  connectTimeoutMs?: number
-  maxPendingBytes?: number
-  createSocket?: SocketFactory
-}
-
-export interface BailianStream {
-  push(chunk: Float32Array): void
-  finish(timeoutMs?: number): Promise<string>
-  abort(): void
-}
-
-export function createBailianStream(opts: BailianStreamOptions): BailianStream {
+function createDashScopeInferenceStream(opts: BailianStreamOptions): BailianStream {
   const model = opts.model ?? DEFAULT_BAILIAN_MODEL
   const taskId = randomUUID()
   const createSocket = opts.createSocket ?? defaultSocketFactory
@@ -131,14 +676,18 @@ export function createBailianStream(opts: BailianStreamOptions): BailianStream {
   let finishRequested = false
   let pending: Uint8Array[] = []
   let pendingBytes = 0
+  let totalAudioBytes = 0
 
-  // Track finalized sentences by sentence_id (or insertion order when omitted) so
-  // duplicate final frames never double-append text.
   const settledOrder: number[] = []
   const settledMap = new Map<number, string>()
   let synthId = -1
   let tail = ''
   let lastShown = ''
+
+  const startedAt = performance.now()
+  let connectMs: number | null = null
+  let finishStartedAt = 0
+  let recognizeMs: number | null = null
 
   let connectTimer: ReturnType<typeof setTimeout> | undefined
   let finishTimer: ReturnType<typeof setTimeout> | undefined
@@ -190,6 +739,7 @@ export function createBailianStream(opts: BailianStreamOptions): BailianStream {
   const complete = () => {
     if (state === 'done' || state === 'failed' || state === 'aborted') return
     state = 'done'
+    if (finishStartedAt > 0) recognizeMs = Math.round(performance.now() - finishStartedAt)
     clearTimers()
     const parts = settledList()
     if (tail.trim()) parts.push(tail.trim())
@@ -265,8 +815,8 @@ export function createBailianStream(opts: BailianStreamOptions): BailianStream {
         clearTimeout(connectTimer)
         connectTimer = undefined
         if (state !== 'connecting' || !ws) return
+        connectMs = Math.round(performance.now() - startedAt)
         state = 'ready'
-        // Flush audio captured while the WebSocket handshake was in flight.
         for (const chunk of pending) {
           try {
             ws.send(chunk)
@@ -308,7 +858,6 @@ export function createBailianStream(opts: BailianStreamOptions): BailianStream {
     })
 
     ws.addEventListener('error', (ev) => {
-      // Undici WebSocket fires `error` without `close` on non-101 handshake failure.
       const detail = ev.message || ev.error?.message || ''
       fail(
         new ApiError(
@@ -337,6 +886,7 @@ export function createBailianStream(opts: BailianStreamOptions): BailianStream {
     push(chunk) {
       if (!chunk.length || state === 'finishing' || state === 'done' || state === 'failed' || state === 'aborted') return
       const bytes = floatToInt16Pcm(chunk)
+      totalAudioBytes += bytes.byteLength
       if (state === 'connecting') {
         if (pendingBytes + bytes.byteLength <= maxPendingBytes) {
           pending.push(bytes)
@@ -357,6 +907,7 @@ export function createBailianStream(opts: BailianStreamOptions): BailianStream {
       if (state === 'failed') return Promise.reject(failure ?? new ApiError('阿里云百炼识别失败', 'network', '阿里云百炼'))
       if (state === 'aborted') return Promise.reject(new ApiError('阿里云百炼识别已取消', 'network', '阿里云百炼'))
       finishRequested = true
+      finishStartedAt = performance.now()
       return new Promise<string>((resolve, reject) => {
         finishResolve = resolve
         finishReject = reject
@@ -376,21 +927,49 @@ export function createBailianStream(opts: BailianStreamOptions): BailianStream {
       const rej = finishReject
       finishResolve = finishReject = null
       rej?.(new ApiError('阿里云百炼识别已取消', 'network', '阿里云百炼'))
+    },
+    getMetrics() {
+      return {
+        connectMs,
+        recognizeMs,
+        audioMs: Math.round((totalAudioBytes / 32_000) * 1000),
+        model
+      }
     }
   }
 }
 
-// Replay a complete 16 kHz PCM buffer through Bailian (used for 历史记录 → 重试).
+/**
+ * 统一入口：按模型协议自动分发至 Qwen Realtime 协议或 DashScope Inference 协议。
+ */
+export function createBailianStream(opts: BailianStreamOptions): BailianStream {
+  const model = opts.model ?? DEFAULT_BAILIAN_MODEL
+  if (isQwenRealtimeModel(model)) {
+    return createQwenRealtimeStream({ ...opts, model })
+  }
+  return createDashScopeInferenceStream({ ...opts, model })
+}
+
+/**
+ * 完整 PCM 回放识别（用于历史重试、备用识别模型回退与实际音频测试）。
+ */
 export async function transcribeBailianPcm(
   apiKey: string,
   pcm: Float32Array,
-  opts: { model?: BailianAsrModel; vocabularyId?: string; createSocket?: SocketFactory } = {}
+  opts: {
+    model?: BailianAsrModel
+    vocabularyId?: string
+    corpusTerms?: readonly string[]
+    createSocket?: SocketFactory
+  } = {}
 ): Promise<string> {
+  const model = opts.model ?? DEFAULT_BAILIAN_MODEL
   const stream = createBailianStream({
     apiKey,
-    model: opts.model,
+    model,
     vocabularyId: opts.vocabularyId,
-    // Offline replay buffers the entire clip before task-started; do not cap at 30 s.
+    corpusTerms: opts.corpusTerms,
+    useServerVad: false, // 离线整段回放使用手动 commit 确保零漏字
     maxPendingBytes: Number.POSITIVE_INFINITY,
     createSocket: opts.createSocket
   })
@@ -398,18 +977,71 @@ export async function transcribeBailianPcm(
     stream.push(pcm.subarray(off, Math.min(pcm.length, off + RETRY_CHUNK_SAMPLES)))
   }
   const timeoutMs = Math.max(FINISH_TIMEOUT_MS, Math.min(45_000, Math.round((pcm.length / 16_000) * 600) + 8_000))
-  return stream.finish(timeoutMs)
+  const text = await stream.finish(timeoutMs)
+  const m = stream.getMetrics()
+  recordAsrUsage({ model, audioMs: m.audioMs, connectMs: m.connectMs, recognizeMs: m.recognizeMs })
+  return text
 }
 
-// Validate a Bailian API key: first via HTTP /models (clean 401 vs network errors),
-// then via a 0-byte WebSocket run-task/finish-task handshake (costs 0 s of audio).
-export async function checkBailianKey(apiKey: string, model: BailianAsrModel = DEFAULT_BAILIAN_MODEL): Promise<void> {
-  await apiRequest(bailianCompatEndpoint(apiKey), '/models', { method: 'GET' }, { timeoutMs: 10_000, attempts: 1 })
-  const probe = createBailianStream({ apiKey, model, connectTimeoutMs: 8_000 })
+/**
+ * 测试百炼 API 连接与指定实时识别模型握手，返回真实连接耗时与识别响应耗时。
+ */
+export async function checkBailianKey(
+  apiKey: string,
+  model: BailianAsrModel = DEFAULT_BAILIAN_MODEL,
+  opts: { createSocket?: SocketFactory } = {}
+): Promise<{ connectMs: number; recognizeMs: number }> {
+  const t0 = performance.now()
+  if (!opts.createSocket) {
+    await apiRequest(bailianCompatEndpoint(apiKey), '/models', { method: 'GET' }, { timeoutMs: 10_000, attempts: 1 })
+  }
+  const probe = createBailianStream({
+    apiKey,
+    model,
+    useServerVad: false,
+    connectTimeoutMs: 8_000,
+    createSocket: opts.createSocket
+  })
   await probe.finish(8_000)
+  const m = probe.getMetrics()
+  return {
+    connectMs: m.connectMs ?? Math.round(performance.now() - t0),
+    recognizeMs: m.recognizeMs ?? 0
+  }
 }
 
-// ---------- Best-effort dictionary hotword sync (never blocks dictation) ----------
+/**
+ * 实际语音识别测试：传入一段 16kHz PCM（用户现录或测试音）验证完整上传、识别与收尾延迟。
+ */
+export async function testBailianRecognition(
+  apiKey: string,
+  model: BailianAsrModel,
+  pcm: Float32Array,
+  opts: { vocabularyId?: string; corpusTerms?: readonly string[]; createSocket?: SocketFactory } = {}
+): Promise<{ transcript: string; connectMs: number; recognizeMs: number; audioMs: number }> {
+  const stream = createBailianStream({
+    apiKey,
+    model,
+    vocabularyId: opts.vocabularyId,
+    corpusTerms: opts.corpusTerms,
+    useServerVad: false,
+    maxPendingBytes: Number.POSITIVE_INFINITY,
+    createSocket: opts.createSocket
+  })
+  for (let off = 0; off < pcm.length; off += RETRY_CHUNK_SAMPLES) {
+    stream.push(pcm.subarray(off, Math.min(pcm.length, off + RETRY_CHUNK_SAMPLES)))
+  }
+  const transcript = await stream.finish(15_000)
+  const m = stream.getMetrics()
+  return {
+    transcript,
+    connectMs: m.connectMs ?? 0,
+    recognizeMs: m.recognizeMs ?? 0,
+    audioMs: m.audioMs
+  }
+}
+
+// ---------- 专属热词表同步（仅 Fun-ASR / Paraformer 使用；Qwen3-ASR 改走 corpus.text 动态上下文） ----------
 
 export interface BailianVocabState {
   keyHash: string
@@ -443,6 +1075,7 @@ export function hydrateBailianVocabularyCache(saved: BailianVocabState | null): 
 }
 
 export function getCachedBailianVocabularyId(apiKey: string, model: BailianAsrModel): string | undefined {
+  if (isQwenRealtimeModel(model)) return undefined
   if (!vocabCache || !apiKey) return undefined
   if (vocabCache.keyHash !== sha(apiKey) || vocabCache.model !== model) return undefined
   return vocabCache.vocabularyId
@@ -452,16 +1085,13 @@ export function resetBailianVocabularyCache(): void {
   vocabCache = null
 }
 
-// Sync user's Saydra dictionary to DashScope's precompiled hotword list in the background.
-// Reuses a persisted vocabularyId (update_vocabulary) so restarts never accumulate orphaned
-// vocabularies on the user's account. Never throws: on any failure recognition runs without it.
 export function syncBailianVocabulary(
   apiKey: string,
   model: BailianAsrModel,
   terms: string[],
   onSaved?: (state: BailianVocabState | null) => void
 ): Promise<string | undefined> {
-  if (!apiKey) return Promise.resolve(undefined)
+  if (!apiKey || isQwenRealtimeModel(model)) return Promise.resolve(undefined)
   const words = cleanHotwords(terms)
   if (!words.length) {
     vocabCache = null
@@ -497,7 +1127,7 @@ export function syncBailianVocabulary(
         return reuseId
       }
     } catch {
-      // Existing vocabulary may have been deleted remotely: fall through to create a fresh one.
+      // 旧词表可能在远端被删：重建
     }
     try {
       const res = await apiRequest(

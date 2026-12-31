@@ -78,6 +78,7 @@ export interface LanServerCallbacks {
   onTransferReceived?: (item: TransferItem) => void
   onDictSyncReceived?: (rules: import('../../shared/speech-engine').SubjectDictRule[]) => void
   onPhoneConnectedChanged?: (connected: boolean) => void
+  onRemoteAck?: (ack: import('./protocol').RemoteAckMsg) => void
 }
 
 export interface LanServerOptions {
@@ -623,11 +624,16 @@ export class LanBridgeServer {
   }
 
   /**
-   * 电脑端右 Alt 联动遥控手机（仅在已连接且用户启用时生效）。
+   * 电脑端快捷键 / 鼠标侧键遥控手机开始、停止或取消录音（携带独立 triggerId 实现 10 态同步与旧会话隔离）。
    */
-  sendRemoteTrigger(action: 'start' | 'stop' | 'cancel'): boolean {
+  sendRemoteTrigger(action: 'start' | 'stop' | 'cancel', triggerId?: string, reason?: string): boolean {
     if (!this.activeWs || this.activeWs.readyState !== WebSocket.OPEN) return false
-    this.sendJson(this.activeWs, { type: 'remote.trigger', action })
+    this.sendJson(this.activeWs, {
+      type: 'remote.trigger',
+      action,
+      triggerId: triggerId ?? '',
+      reason: reason ?? ''
+    })
     return true
   }
 
@@ -1096,6 +1102,10 @@ export class LanBridgeServer {
         if (Array.isArray(msg.rules)) {
           this.opts.callbacks.onDictSyncReceived?.(msg.rules)
         }
+        return
+
+      case 'remote.ack':
+        this.opts.callbacks.onRemoteAck?.(msg)
         return
 
       case 'audio.start':
