@@ -55,7 +55,7 @@ export async function runSubjectSpeechPipeline(input: SpeechPipelineRunInput): P
   const pipelineMode = cfg.pipelineMode
   const cleanOutput = (text: string) =>
     cfg.enableOralCleanup && processMode !== 'raw' && input.source !== 'phone_text'
-      ? cleanOralFillers(text, cfg.personalStyle)
+      ? cleanOralFillers(text, cfg.personalStyle, cfg.enableAutoFormat)
       : text
 
   // 1. 若有原始 PCM，先做 20ms 能量 VAD + 短符号保护检查（纯静音直接返回空，绝不调大模型）

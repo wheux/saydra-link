@@ -9,6 +9,16 @@ import { dirname, resolve } from 'node:path'
 const repoRoot = resolve(import.meta.dirname, '..', '..')
 const sourceFile = resolve(repoRoot, 'shared-rules', 'subject-rules.json')
 const androidTargetFile = resolve(repoRoot, 'android', 'app', 'src', 'main', 'assets', 'rules', 'subject-rules.json')
+const iosTargetFile = resolve(
+  repoRoot,
+  'ios',
+  'Packages',
+  'SaydraLinkCore',
+  'Sources',
+  'SaydraLinkCore',
+  'Resources',
+  'subject-rules.json'
+)
 
 function sha256File(path: string): string {
   return createHash('sha256').update(readFileSync(path)).digest('hex')
@@ -33,24 +43,32 @@ function main(): void {
   validateRulesJson(sourceFile)
 
   if (checkOnly) {
-    if (!existsSync(androidTargetFile)) {
-      throw new Error(`找不到 Android 规则副本: ${androidTargetFile}（请先运行 npm run sync:rules）`)
+    for (const [label, targetFile] of [
+      ['Android', androidTargetFile],
+      ['iPadOS', iosTargetFile]
+    ] as const) {
+      if (!existsSync(targetFile)) {
+        throw new Error(`找不到 ${label} 规则副本: ${targetFile}（请先运行 npm run sync:rules）`)
+      }
+      const srcHash = sha256File(sourceFile)
+      const dstHash = sha256File(targetFile)
+      if (srcHash !== dstHash) {
+        throw new Error(
+          `多端学科规则文件不一致（${label}）！\n  shared-rules SHA-256: ${srcHash}\n  ${label} SHA-256: ${dstHash}\n请运行 npm run sync:rules 同步。`
+        )
+      }
     }
     const srcHash = sha256File(sourceFile)
-    const dstHash = sha256File(androidTargetFile)
-    if (srcHash !== dstHash) {
-      throw new Error(
-        `双端学科规则文件不一致！\n  shared-rules SHA-256: ${srcHash}\n  android/assets SHA-256: ${dstHash}\n请运行 npm run sync:rules 同步。`
-      )
-    }
-    console.log(`[sync-rules] 双端 subject-rules.json 一致性校验通过 (sha256=${srcHash.slice(0, 16)}...)`)
+    console.log(`[sync-rules] Windows / Android / iPadOS 三端 subject-rules.json 一致性校验通过 (sha256=${srcHash.slice(0, 16)}...)`)
     return
   }
 
-  mkdirSync(dirname(androidTargetFile), { recursive: true })
-  copyFileSync(sourceFile, androidTargetFile)
-  const hash = sha256File(androidTargetFile)
-  console.log(`[sync-rules] 已将 shared-rules/subject-rules.json 同步至 Android assets (sha256=${hash.slice(0, 16)}...)`)
+  for (const targetFile of [androidTargetFile, iosTargetFile]) {
+    mkdirSync(dirname(targetFile), { recursive: true })
+    copyFileSync(sourceFile, targetFile)
+  }
+  const hash = sha256File(sourceFile)
+  console.log(`[sync-rules] 已将 shared-rules/subject-rules.json 同步至 Android 与 iPadOS (sha256=${hash.slice(0, 16)}...)`)
 }
 
 main()

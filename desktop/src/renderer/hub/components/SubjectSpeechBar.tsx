@@ -26,7 +26,7 @@ const PROCESS_MODES: { value: SpeechProcessMode; label: string }[] = [
   { value: 'ai_polish', label: 'AI纠错+润色' }
 ]
 
-export function SubjectSpeechBar() {
+export function SubjectSpeechBar({ cloudRefine }: { cloudRefine?: boolean }) {
   const toast = useToast()
   const [cfg, setCfg] = useState<SubjectSpeechConfig | null>(null)
   const [snap, setSnap] = useState<SpeechResultSnapshot | null>(null)
@@ -50,6 +50,10 @@ export function SubjectSpeechBar() {
   }, [])
 
   if (!cfg) return null
+
+  const localOnly = cfg.pipelineMode === 'local_only' || cfg.processMode === 'local_rules'
+  const directAudio = cfg.pipelineMode === 'multimodal_direct' && cfg.directAudioEnabled
+  const cloudOff = !localOnly && !directAudio && cfg.processMode !== 'raw' && cloudRefine === false
 
   const patch = async (p: Partial<SubjectSpeechConfig>) => {
     const next = await window.rea.speechSaveConfig(p)
@@ -96,11 +100,10 @@ export function SubjectSpeechBar() {
       <div class="subject-bar-head">
         <span class="section-title">学科语音输入</span>
         <span class="subject-badge">
-          {cfg.pipelineMode === 'local_only'
-            ? '完全本地（离线）'
-            : cfg.pipelineMode === 'multimodal_direct' && cfg.directAudioEnabled
-              ? '多模态直出（音频直发）'
-              : '混合识别（默认推荐）'}
+          {directAudio ? '多模态直出（音频直发）'
+            : cfg.processMode === 'raw' ? '本机听写 · 原始识别'
+            : localOnly || cloudOff ? '本机听写 · 本地整理'
+            : '本机听写 · 本地整理 + AI'}
         </span>
         {cfg.confirmBeforePaste && <span class="v05-pill fav">确认后输入</span>}
       </div>
@@ -131,6 +134,10 @@ export function SubjectSpeechBar() {
           />
         </div>
       </div>
+
+      {cloudOff && (
+        <p class="clip-meta">本机录音的 AI 润色已关闭。可在「设置 → 模型服务」开启，手机听写单独设置。</p>
+      )}
 
       {snap && (
         <div class="speech-compare">

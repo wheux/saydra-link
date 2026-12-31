@@ -679,14 +679,14 @@ function ModelsPage({ s, save }: { s: PublicSettings; save: Save }) {
           title="电脑本机录音默认启用 AI 润色"
           description={
             s.cloudRefineEnabled
-              ? '已开启：电脑本机快捷键录音会调用下方主用大模型清理口头禅与标点；手机端「手机麦克风」和「传文字」各自独立选择「原样输出」或「AI 润色」（默认原样输出），润色失败自动输出原文。'
-              : '默认原样输出：电脑本机录音不外发文本；手机端「手机麦克风」与「传文字」可在手机界面按需选择「AI 润色」（使用下方已配置大模型），「电脑通用麦克风」只传声音。'
+              ? '本机听写选择 AI 处理方式后，可使用下方的模型整理文字。润色失败时保留本地整理结果。手机听写单独设置。'
+              : '本机听写关闭 AI 文字润色后，仍按设置在本地清理语气词和断句。选择「原始识别」可保留原文。手机听写和多模态音频直发单独设置。'
           }
         >
           <Switch
             label="电脑本机录音默认启用 AI 润色"
             checked={s.cloudRefineEnabled}
-            onChange={(v) => save({ cloudRefineEnabled: v }, v ? '电脑本机录音已开启 AI 润色' : '电脑本机录音已设为原样输出')}
+            onChange={(v) => save({ cloudRefineEnabled: v }, v ? '电脑本机录音已开启 AI 润色' : '电脑本机录音已关闭 AI 润色')}
           />
         </Row>
         <div class="provider-list" role="radiogroup" aria-label="润色服务">

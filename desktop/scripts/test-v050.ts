@@ -409,6 +409,22 @@ async function runAllTests(): Promise<void> {
     assert.equal(cleaned.snapshot.finalText, '先看题目，然后算一下。')
     const verbatim = await runSubjectSpeechPipeline({ ...input, rawTranscript, overrideProcessMode: 'raw' })
     assert.equal(verbatim.snapshot.finalText, rawTranscript)
+    const fragmented = '先看一看这个文件。然后。按里面的要求。呃，准备 iPad 端。'
+    const expected = '先看一看这个文件，然后按里面的要求准备 iPad 端。'
+    const speech = { ...input, rawTranscript: fragmented }
+    const fixed = await runSubjectSpeechPipeline(speech)
+    assert.equal(fixed.snapshot.rawText, fragmented)
+    assert.equal(fixed.snapshot.finalText, expected)
+    const split = '先看看这个文件。然后按照。呃，里面的要求。嗯，准备iPad端。'
+    const retry = await runSubjectSpeechPipeline({ ...input, rawTranscript: split })
+    assert.equal(retry.snapshot.finalText, '先看看这个文件，然后按照里面的要求准备 iPad 端。')
+    assert.equal(retry.snapshot.rawText, split)
+    const fallback = await runSubjectSpeechPipeline({ ...speech, overrideProcessMode: 'ai_polish' })
+    assert.equal(fallback.snapshot.finalText, expected)
+    const unformatted = await runSubjectSpeechPipeline({ ...speech, config: { ...local, enableAutoFormat: false } })
+    assert.equal(unformatted.snapshot.finalText, fragmented.replace('呃，', ''))
+    const original = await runSubjectSpeechPipeline({ ...speech, overrideProcessMode: 'raw' })
+    assert.equal(original.snapshot.finalText, fragmented)
     const silence = await runSubjectSpeechPipeline({ ...input, rawTranscript: '[呼吸声]呃，嗯，' })
     assert.equal(silence.snapshot.finalText, '')
     const meaning = await runSubjectSpeechPipeline({ ...input, rawTranscript: '额外条件是看那个点，不能改成负数。' })

@@ -13,6 +13,7 @@ import WebSocket from 'ws'
 import {
   BAILIAN_MODEL_CATALOG,
   buildQwenCorpusText,
+  stripCorpusEcho,
   buildQwenRealtimeWsUrl,
   checkBailianKey,
   createBailianStream,
@@ -202,6 +203,15 @@ async function testQwenRealtimeProtocol(): Promise<void> {
     createSocket: mockFactory
   })
   assert.equal(rec.transcript, '测试成功 123')
+  const echoed = 'DNA、RNA、mRNA、tRNA、rRNA、ATP、ADP、NADPH、基因型、表现型、ChatGPT、Codex'
+  const injected = '前缀、' + echoed + '、Android'
+  assert.equal(stripCorpusEcho(echoed + '，哦，还有个bug', injected), '哦，还有个bug')
+  assert.equal(stripCorpusEcho(echoed, injected), '')
+  const screen = echoed + '、Antigravity、Claude、Grok、Typeless、Saydra、Saydra Link、MinerU、Markdown、LaTeX、Python、Android'
+  const full = screen.replace('Codex、Antigravity', 'Codex、GitHub、Antigravity、Gemini')
+  assert.equal(stripCorpusEcho(screen + '，哦，还有个bug', full), '哦，还有个bug')
+  assert.equal(stripCorpusEcho(echoed, ''), echoed)
+  assert.equal(stripCorpusEcho('DNA、RNA、mRNA、tRNA、rRNA、ATP、ADP、NADPH', injected), 'DNA、RNA、mRNA、tRNA、rRNA、ATP、ADP、NADPH')
   assert.equal(buildQwenCorpusText(['a', 'a', 'b']), 'a、b')
   assert.ok(getAsrUsageStats().totalAudioMs >= 0)
   console.log('  ✓ [1] Qwen3-ASR-Flash-Realtime 官方 Realtime WebSocket 协议与统计测试通过')

@@ -146,7 +146,7 @@ export function SubjectSpeechSettings() {
       <Row title="智能口误修正" description="识别「不对/算了还是」等主动改口，以最后说法为准；不篡改正常否定与推理。">
         <Switch label="智能口误修正" checked={cfg.enableSelfCorrection} onChange={(v) => void update({ enableSelfCorrection: v })} />
       </Row>
-      <Row title="智能断句与编号列表排版" description="自动添加标点、问号，多项要求自动生成编号列表。">
+      <Row title="智能断句与编号列表排版" description="配合智能口语清理，合并因换气被拆开的短语。自动补问号，多项要求可排成编号列表。">
         <Switch label="自动排版" checked={cfg.enableAutoFormat} onChange={(v) => void update({ enableAutoFormat: v })} />
       </Row>
       <Row title="中英专有名词纠错" description="自动规范 ChatGPT、Codex、GitHub、Antigravity、LaTeX、Markdown 等常见大小写与误听。">

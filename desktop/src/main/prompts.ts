@@ -164,6 +164,7 @@ export function buildDirectAudioSystemPrompt(p: PromptBuildContext): string {
     '',
     '【口语整理规则】',
     '- 删除无意义口头禅与停顿词（嗯、呃、啊、那个、就是说、句首多余然后）及口吃重复（保留数学公式中重复变量和数字）。',
+    '- 按语义断句，别把换气和犹豫当成句末。连接词、介词短语和它们引出的动作要连贯，保留真正的句末标点。',
     '- 识别说话中的主动改口（「不对/哦不对/算了还是/应该是/我刚才讲错了」），仅保留最后确认的说法；注意区分正常否定、比较和推理过程，绝不误删。',
     '- 中文一律使用简体字；保留中英混说专有名词标准写法（ChatGPT、Codex、GitHub、Antigravity、Gemini、Claude、LaTeX、Markdown、Python、API、Token）。',
     '- 多项并列要求或步骤拆成「1. / 2. 」编号列表；一两句短内容写成一行不强行换行。',
@@ -211,6 +212,7 @@ export function buildSubjectRefineSystemPrompt(p: PromptBuildContext): string {
     '【机器转写常见误差修复】',
     '- 修复同音近音错字（仅当上下文明确时修正，拿不准照原文）。',
     '- 还原被拆开或音译的英文专有名词（如 "get hub"→GitHub、"la tex"→LaTeX、"anti gravity"→Antigravity）。',
+    '- 识别器可能把换气写成句号。合并被停顿拆散的短语，如「先读文件。然后。按要求。修改。」整理为「先读文件，然后按要求修改。」保留独立句子、原文引用和代码。',
     '- 补全合理标点与问句问号；长段或多条要求按语义分段或整理为编号列表。',
     p.polishEnabled === false
       ? '- 当前处于「纠错不润色」模式：仅修正识别错误、口误和学科符号格式，尽量保持原表达不改写。'

@@ -823,7 +823,9 @@ async function finishPhoneDictationAudio(
   setView(processingView(dictMode, 'phone-audio'))
 
   try {
-    if (finished.voicedMs < MIN_VOICED_MS || finished.pcm.length < MIN_TAIL_SAMPLES) {
+    // A live caption is evidence of quiet speech. Still require a final transcript before delivery.
+    const quietWithoutCaption = firstCaptionMs === null && finished.voicedMs < MIN_VOICED_MS
+    if (quietWithoutCaption || finished.pcm.length < MIN_TAIL_SAMPLES) {
       jobBailian?.abort()
       setView({ kind: 'idle' })
       showAlert({ title: '没有检测到语音', description: '手机麦克风未输入有效语音内容。', autoHideMs: 2500 })
@@ -1852,7 +1854,7 @@ function startAudioStream(onPartial?: (settled: string, tail: string) => void, e
     const clean = (text: string) => {
       const replaced = applyReplacements(text, rules)
       return speech.enableOralCleanup && speech.processMode !== 'raw'
-        ? cleanOralFillers(replaced, speech.personalStyle)
+        ? cleanOralFillers(replaced, speech.personalStyle, speech.enableAutoFormat)
         : replaced
     }
     const t0 = Date.now()

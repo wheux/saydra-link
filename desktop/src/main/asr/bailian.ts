@@ -273,6 +273,34 @@ export function buildQwenCorpusText(terms?: readonly string[]): string {
   return picked.join('、')
 }
 
+// Only suppress long, ordered copies of the actual per-session prompt at a segment boundary.
+export function stripCorpusEcho(text: string, corpus: string): string {
+  if (!corpus || text.length < 19) return text
+  const normalize = (value: string) => value.replace(/\s+/g, '').toLowerCase()
+  const terms = corpus.split('、').map(normalize)
+  const fields = text.split(/[、，,；;。\n]+/)
+  if (fields.length < 10) return text
+  const start = terms.indexOf(normalize(fields[0]))
+  if (start < 0) return text
+  let count = 0
+  let cursor = start
+  // ASR can skip entries (e.g. GitHub, Gemini) while reciting the prompt.
+  for (const field of fields) {
+    const next = terms.indexOf(normalize(field), cursor)
+    if (next < 0 || next - cursor > 3) break
+    cursor = next + 1
+    count++
+  }
+  if (count < 10) return text
+  let offset = 0
+  for (const delimiter of text.matchAll(/[、，,；;。\n]+/g)) {
+    offset = delimiter.index! + delimiter[0].length
+    if (--count === 0) return text.slice(offset).trimStart()
+  }
+  return ''
+}
+
+
 export function createQwenRealtimeStream(opts: BailianStreamOptions): BailianStream {
   const model: BailianAsrModel = opts.model ?? 'qwen3-asr-flash-realtime'
   const createSocket = opts.createSocket ?? defaultSocketFactory
@@ -317,12 +345,14 @@ export function createQwenRealtimeStream(opts: BailianStreamOptions): BailianStr
     connectTimer = finishTimer = sessionConfigFallbackTimer = undefined
   }
 
-  const settledList = (): string[] => settledOrder.map((id) => settledMap.get(id) ?? '').filter(Boolean)
+  const corpusText = buildQwenCorpusText(opts.corpusTerms)
+  const settledList = (): string[] =>
+    settledOrder.map((id) => stripCorpusEcho(settledMap.get(id) ?? '', corpusText)).filter(Boolean)
 
   const currentTail = (): string => {
     // 若当前活跃 item 已经定稿入 settledMap，则不再重复展示为 tail
     if (activeItemId && settledMap.has(activeItemId)) return ''
-    return (activeStableText + activeStashText).trim()
+    return stripCorpusEcho((activeStableText + activeStashText).trim(), corpusText)
   }
 
   const emitText = () => {
@@ -438,7 +468,6 @@ export function createQwenRealtimeStream(opts: BailianStreamOptions): BailianStr
     if (!ws || sessionUpdateSent || state === 'failed' || state === 'aborted' || state === 'done') return
     sessionUpdateSent = true
     state = 'configuring'
-    const corpusText = buildQwenCorpusText(opts.corpusTerms)
     const transcriptionCfg: Record<string, unknown> = {
       language: 'zh'
     }

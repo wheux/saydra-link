@@ -226,17 +226,21 @@ function MicDevices() {
 
 export function Home({ version }: { version: number }) {
   const [stats, setStats] = useState<HomeStats | null>(null)
+  const [cloudRefine, setCloudRefine] = useState<boolean>()
   const [bindings, setBindings] = useState<ShortcutBindings | null>(null)
   useEffect(() => {
     void window.rea.stats().then(setStats)
-    void window.rea.getSettings().then((s) => setBindings(s.shortcuts))
+    void window.rea.getSettings().then((s) => {
+      setBindings(s.shortcuts)
+      setCloudRefine(s.cloudRefineEnabled)
+    })
   }, [version])
 
   return (
     <div class="page home">
       <h1 class="page-title">说话，不要打字</h1>
       <MicDevices />
-      <SubjectSpeechBar />
+      <SubjectSpeechBar cloudRefine={cloudRefine} />
       <div class="home-columns">
         <div class="home-main">
           <div class="dotted-card">

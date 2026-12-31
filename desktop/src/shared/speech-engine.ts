@@ -332,10 +332,40 @@ export function detectVoiceCommand(raw: string): VoiceCommandAction | null {
 
 // ---------- 3. Typeless 风格口语清理、语义去重、口误修正与智能排版 ----------
 
+// 一个介词短语可能被多次拆开。先连接介词和修饰语，再处理中心词与后续动作。
+// 捕获并原样保留左侧边界，不能把前一个完整句子的句号也删掉。
+const instructionPhrase = new RegExp([
+  String.raw`(^|[，,。！？!?；;：:\r\n]|然后|接着|接下来|再|先|请|帮我|需要|你|我们)`,
+  String.raw`((?:按照?|根据|依据|照着)(?:。[ \t]*)?`,
+  String.raw`[^。！？!?，,；;：:\r\n]{0,20}(?:(?:。[ \t]*)?的(?:。[ \t]*)?)?`,
+  String.raw`(?:要求|说明|步骤|提示|方法|规则|格式|方案|标准|文档|指示|条件|规范|流程|计划|建议)`,
+  String.raw`(?:。[ \t]*(?=再|来|去|帮|给|请|做|写|准备|生成|制作|修改|调整|整理|处理|实现|开发|完成|执行|安装|配置|检查|更新|输出|回答|计算|分析|解答|设计|创建|编写|继续|把|将|进行))?)`
+].join(''), 'gu')
+
+// 百炼等识别器会把一次气口写成句号。只连接有明确语法线索的片段，
+// 不根据句子长短删标点，也不跨换行、问句、引用和代码重新断句。
+function repairSpeechPauses(text: string): string {
+  if (!text.includes('。')) return text
+  const protectedParts = /(\x60{3}[\s\S]*?\x60{3}|\x60[^\x60\n]*\x60|“[^”]*”|「[^」]*」|"[^"\n]*")/gu
+  return text.split(protectedParts).map((part, i) => {
+    if (i % 2 || !part.includes('。')) return part
+    return part
+      // 「先做 A。然后做 B」和单独成句的连接词，前面改用逗号。
+      .replace(/((?:^|[，,。！？!?；;：:\r\n]|请|我|你|们|再|就)先[^。！？!?；;\r\n]{1,36})。[ \t]*(?=(?:然后|接着)[ \t]*[\p{L}\d](?![？?]))/gu, '$1，')
+      .replace(/([\p{L}\d)）])。[ \t]*(?=(?:然后|接着|接下来|但是|所以|并且|而且)。[ \t]*[\p{L}\d])/gu, '$1，')
+      .replace(/(^|[，,。！？!?；;：:\r\n])[ \t]*(然后|接着|接下来|但是|所以|并且|而且)。[ \t]*(?=[\p{L}\d])/gu, '$1$2')
+      // 悬空的请求、介词短语后面还有动作。限制短语长度，避免吞掉句末标点。
+      .replace(/(^|[，,。！？!?；;：:\r\n])((?:(?:我想|我希望|我需要|请你|帮我|麻烦你)。[ \t]*)+)(?=[\p{L}\d])/gu,
+        (_, boundary, request) => boundary + request.replace(/。[ \t]*/g, ''))
+      .replace(instructionPhrase, (_, boundary, phrase) => boundary + phrase.replace(/。[ \t]*/g, ''))
+      .replace(/((?:^|[，,。！？!?；;：:\r\n]|然后|接着|接下来|再|先|请|帮我|需要|你|我们)把[^。！？!?，,；;\r\n]{1,20})。[ \t]*(?=(?:发给|发送|改成|放到|放在|保存|打开|关掉|删除|复制|粘贴|移到|传到|整理|翻译|转换|分享|导入|导出))/gu, '$1')
+  }).join('')
+}
+
 /**
  * 智能口语清理：删掉无意义填充词与停顿词，保留用户原本口语词（如咱们、啥、呀）与正常语义。
  */
-export function cleanOralFillers(text: string, style: PersonalStyle = 'natural'): string {
+export function cleanOralFillers(text: string, style: PersonalStyle = 'natural', formatPauses = true): string {
   if (style === 'raw_spoken') return text
   // PR #1 · 连续犹豫音和 ASR 明确标注的气口。保留「额外」「那个点」等实词。
   let out = text.replace(/(?:【(?:呼吸声|吸气声|喘气声)】|\[(?:呼吸声|吸气声|喘气声|breath(?:ing)?|inhale)\])/gi, '')
@@ -355,7 +385,7 @@ export function cleanOralFillers(text: string, style: PersonalStyle = 'natural')
   out = out.replace(/([想问看说做写改把])\s*那个[，,\s]+(?:就是)?/g, '$1')
   out = out.replace(/^[，,、\s]+/, '')
   out = out.replace(/[，,]{2,}/g, '，')
-  return out.trim()
+  return formatPauses ? repairSpeechPauses(out.trim()) : out.trim()
 }
 
 /**
@@ -1140,7 +1170,7 @@ export function transformSpeechText(rawText: string, opts: SpeechEngineOptions):
   // 2. 口语清理 + 语义去重 + 口误修正 + 专有名词纠错
   let cleaned = raw
   if (opts.enableOralCleanup !== false) {
-    const next = cleanOralFillers(cleaned, opts.style)
+    const next = cleanOralFillers(cleaned, opts.style, opts.enableAutoFormat)
     if (next !== cleaned) appliedRules.push('oral_cleanup')
     cleaned = next
   }
