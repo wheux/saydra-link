@@ -11,16 +11,37 @@ section{background:white;border:1px solid #dae3dc;border-radius:20px;padding:18p
 article{min-height:78px;display:grid;place-items:center;font-size:24px;line-height:1.6;white-space:pre-line;text-align:center}
 progress{width:100%;accent-color:#13735e;height:7px}nav{justify-content:center}footer{margin-top:14px}button:disabled{opacity:.45;cursor:default}#notice{font-size:14px;min-height:22px}#echo{border-color:#278579}#done:enabled{background:#a93422;color:white}#rate{min-width:54px;text-align:center}
 button[aria-pressed=true]{color:white;background:#15564b}#study-none{margin-left:auto}p{color:#586e69;overflow-wrap:anywhere}
+.line{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:8px 0}.line strong{margin-right:auto}#phase,#stats{color:#226660;font-variant-numeric:tabular-nums}select,input{font:inherit;min-height:38px;border:1px solid #cbd9d4;border-radius:8px;padding:5px}input[type=number]{width:66px}#written{flex:1}details{margin:12px 0}summary{cursor:pointer;font-weight:600;color:#225550}#book{max-height:200px;overflow:auto}#book button{margin:4px}#holdEn,#holdCn{touch-action:none;user-select:none}.practice button{padding:8px 14px}#notice{position:sticky;bottom:0;background:#f4f6f3;padding:8px}
+#progress{display:block;width:100%;min-height:18px;accent-color:#13735e;cursor:pointer;padding:0}
+body{margin:0}section{border:1px solid #dde7e1;box-shadow:0 3px 8px #1c514205}
+#study-play,#flow[aria-pressed=true]{background:#15564b;color:white}
+#study-play{font-weight:600}#count{font-size:14px}#phase{font-size:14px}
+header h1{margin-block:8px}.practice{padding-block:10px}
+#stats{font-size:14px}#notice:empty{display:none}button:active:not(:disabled){transform:translateY(1px)}
+@media(max-width:620px){main{padding:10px}section{padding:12px}button{padding:9px 11px}#study-none{margin-left:0}#study-play{min-width:80px}}
 </style></head><body><main>
 <header><h1>英语精听</h1><button id="load">选择音频与字幕</button><input id="files" hidden type="file" multiple accept="audio/*,.srt,.lrc"></header>
 <p id="info">同时选择一份音频和它的 SRT 或 LRC 字幕。材料仅在本窗口使用。双语字幕请在同一时间段内分行，或写成 Hello | 你好。仅显示已有字幕，不自动翻译。</p>
 <section><small id="count">单句精听　/　句末自动暂停</small>
-<article id="caption">请选择学习材料</article><progress id="progress" max="1" value="0"></progress>
+<article id="caption">请选择学习材料</article><input type="range" aria-label="本句播放位置" title="拖动定位，再点设 A 或设 B" id="progress" min="0" max="1" step="0.001" value="0">
 <footer><button id="study-slower">−</button><span id="rate">1.0×</span><button id="study-faster">＋</button><button id="study-none">全隐藏</button><button id="study-original">只看原文</button><button id="study-translated">只看译文</button><button id="study-both">双语</button></footer></section>
 <nav><button id="study-previous">上一句</button><button id="study-play">播放</button><button id="study-repeat">重听本句</button><button id="study-next">下一句</button></nav>
+<section class="practice">
+<div class="line"><strong>播放练习</strong><span id="phase"></span></div>
+<div class="line"><label>次数 <select id="loops"><option value="1">单次</option><option value="2">2 次</option><option value="3">3 次</option><option value="5">5 次</option><option value="0">无限</option></select></label>
+<label>间隔 <select id="gaps"><option>0</option><option selected>1</option><option>2</option><option>3</option><option>5</option></select> 秒</label>
+<button id="flow">渐进精听</button>
+<button id="markA">设 A</button><button id="markB">设 B</button><button id="unmark">清除区间</button></div>
+<div class="line"><button id="rate.75">0.75×</button><button id="rate.100">1×</button><button id="rate.125">1.25×</button><button id="rate.150">1.5×</button>
+<button id="holdEn">按住看原文</button><button id="holdCn">按住看译文</button></div>
+<details><summary>自定义五轮精听</summary><p>每句按下列顺序练习。开始后自动进入下一句，再点一次停止。设置保存在本机。</p><div id="stages" class="line"></div></details>
+<details><summary>听写核对</summary><div class="line"><input id="written" type="text" placeholder="输入听到的英文" autocomplete="off" spellcheck="false"><button id="check">核对</button><button id="retry">重新听写</button></div><p id="checked"></p></details>
+</section>
 <footer><button title="需先在 iPad 开启通用麦。听完原音会自动开始录音。" id="echo">听后跟读</button><button id="done" disabled>结束录音</button>
 <button id="mine">我的录音</button><button id="compare">连续对比</button><button id="export">导出给 Gemini</button></footer>
 <canvas id="waves" width="1000" height="80" style="width:100%;height:54px"></canvas>
-<nav><button id="star">收藏</button><select id="reason" aria-label="错因" style="font:inherit;padding:10px;border-radius:10px"><option>未分类</option><option>连读</option><option>弱读</option><option>生词</option><option>熟词生音</option><option>语速</option><option>发音</option></select>
+<nav><button id="star">收藏</button><select id="reason" aria-label="错因" style="font:inherit;padding:10px;border-radius:10px"><option>未分类</option><option>连读</option><option>弱读</option><option>生词</option><option>熟词生音</option><option>语速</option><option>发音</option><option>句子结构</option><option>句意理解</option></select>
 <button id="review">复习</button><button id="clear">清除本课记录</button></nav>
-<p id="notice" role="status"></p><audio id="track"></audio><audio id="take"></audio></main><script type="module" src="./study.ts"></script></body></html>
+<details><summary id="bookTitle">本课错句本</summary>
+<div class="line"><select aria-label="按错因筛选" id="filter"><option>全部错因</option></select><button id="due">到期复习</button><button id="known">记住了</button><button id="again">再练</button></div>
+<div id="book"></div></details><p id="stats"></p><p id="notice" role="status"></p><audio id="track"></audio><audio id="take"></audio></main><script type="module" src="./study.ts"></script></body></html>

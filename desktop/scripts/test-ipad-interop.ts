@@ -168,6 +168,7 @@ async function main() {
         refineReady: true,
         ocrReady: true
       }),
+      onStudyQuery: async (source,peek,check)=>({status:source,caption:peek,answer:check?'test':''}),
       onVoiceControl(action) { controls.push(action); return "" },
       onAudioStart: async () => ({ ok: true }),
       onAudioPcm: (_sid, purpose, samples, rms, sampleRate) => {
@@ -364,7 +365,16 @@ async function main() {
     assert.ok(await command(androidWs,'daily.play'))
     assert.ok(await command(ipadWs,'daily.invalid'))
     assert.equal(await command(ipadWs,'daily.play'),'')
-    const remoteActions=['daily.previous','daily.next','daily.slower','daily.faster','daily.back','daily.forward','daily.translation','daily.reveal',
+    const query=async(ws:WebSocket)=>{
+      const id=randomUUID()
+      const response=waitWsJson(ws,m=>m.type==='study.state'&&m.id===id)
+      ws.send(JSON.stringify({type:'study.query',source:'study',peek:'original',check:'1',id}))
+      return response
+    }
+    assert.equal((await query(ipadWs)).answer,'test')
+    assert.equal((await query(androidWs)).answer,undefined)
+    assert.ok(await command(ipadWs,'rate.999'))
+    const remoteActions=['loop.0','gap.3','flow','rate.75','reason.8','filter.9','markA','markB','unmark','known','again','due','daily.previous','daily.next','daily.slower','daily.faster','daily.back','daily.forward','daily.translation','daily.reveal',
       ...['','daily.','daily.single.'].flatMap(prefix=>['none','original','translated','both'].map(mode=>prefix+mode))]
     for(const action of remoteActions)assert.equal(await command(ipadWs,action),'')
     assert.ok(await command(androidWs,'daily.single.both'))

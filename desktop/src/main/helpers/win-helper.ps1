@@ -42,6 +42,34 @@ public static class ReaHelper {
         }
         return GetForegroundWindow()==hwnd;
     }
+    // Never synthesize global keystrokes for background playback.
+    // Only accept an unambiguous, enabled button in the player's own window.
+    public static bool TryPlaybackButton(bool resume, bool invoke) {
+        IntPtr target=IntPtr.Zero;
+        int pid=0;
+        foreach(var p in System.Diagnostics.Process.GetProcessesByName("ting_en")) {
+            using(p) {
+                var w=p.MainWindowHandle;
+                if(w==IntPtr.Zero) continue;
+                if(target!=IntPtr.Zero) return false;
+                target=w;pid=p.Id;
+            }
+        }
+        if(target==IntPtr.Zero || IsIconic(target)) return false;
+        var root=AutomationElement.FromHandle(target);
+        var filter=new AndCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Button),
+            new PropertyCondition(AutomationElement.IsEnabledProperty,true),
+            new PropertyCondition(AutomationElement.NameProperty,resume?"\u64ad\u653e":"\u6682\u505c"));
+        var match=root.FindAll(TreeScope.Descendants,filter);
+        if(match.Count!=1 || match[0].Current.ProcessId!=pid || match[0].Current.IsOffscreen) return false;
+        object pattern;
+        if(!match[0].TryGetCurrentPattern(InvokePattern.Pattern,out pattern)) return false;
+        uint owner;
+        if(GetWindowThreadProcessId(target,out owner)==0 || owner!=pid) return false;
+        if(invoke)((InvokePattern)pattern).Invoke();
+        return true;
+    }
     public static string DailyAssist(string action) {
         IntPtr target=IntPtr.Zero;
         foreach(var process in System.Diagnostics.Process.GetProcessesByName("ting_en")) {
@@ -317,7 +345,24 @@ function Invoke-DailyBackground([string]$action) {
         Add-Type -AssemblyName System.Runtime.WindowsRuntime
         $type = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime]
         $manager = Wait-DailyOperation ($type::RequestAsync()) $type
-        return Invoke-DailyMedia $action ($manager.GetSessions())
+        $sessions = $manager.GetSessions()
+        $targets = @($sessions | Where-Object { $_.SourceAppUserModelId -eq 'ting_en.exe' })
+        # Some Electron builds report Playing while the local player is paused.
+        # In that case try a named control first and never issue a second toggle.
+        if ($action -eq 'play' -and $targets.Count -le 1) {
+            $actual = Get-DailyPlayback
+            if ($actual -ne 'Unknown' -and (!$targets.Count -or $targets[0].GetPlaybackInfo().PlaybackStatus -ne $actual)) {
+                if ([ReaHelper]::TryPlaybackButton(($actual -eq 'Paused'), $true)) {
+                    for ($i=0; $i -lt 10; $i++) {
+                        Start-Sleep -Milliseconds 70
+                        $next = Get-DailyPlayback
+                        if ($next -ne 'Unknown' -and $next -ne $actual) { return 'sent' }
+                    }
+                    return 'unconfirmed'
+                }
+            }
+        }
+        return Invoke-DailyMedia $action $sessions
     } catch { return 'mediaError' }
 }
 
@@ -338,6 +383,9 @@ while ($true) {
         $id = $req.id
         $before = if ($req.before) { [int]$req.before } else { 0 }
         switch ($req.cmd) {
+            'dailyStatus' {
+                $out = @{ running = [bool](Get-Process -Name ting_en -ErrorAction SilentlyContinue); state = Get-DailyPlayback }
+            }
             'dailyAssist' {
                 $initial = if ($req.action -eq 'play') { Get-DailyPlayback }
                 $reason = [ReaHelper]::DailyAssist([string]$req.action)

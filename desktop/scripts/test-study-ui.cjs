@@ -8,7 +8,7 @@ let tapped=false
 ipcMain.handle('study:tap',(_,enabled)=>tapped=enabled)
 const sleep=ms=>new Promise(r=>setTimeout(r,ms))
 const log=x=>fs.appendFileSync(path.resolve(__dirname,'../../electron-test/smoke.log'),String(x)+'\n')
-setTimeout(()=>app.exit(2),18000)
+setTimeout(()=>app.exit(2),45000)
 app.whenReady().then(async()=>{
  const win=new BrowserWindow({show:false,webPreferences:{sandbox:true,backgroundThrottling:false,preload:path.join(out,'preload/study.cjs')}})
  const wc=win.webContents
@@ -29,6 +29,53 @@ app.whenReady().then(async()=>{
  })()`)
  await sleep(400)
  const state=()=>run("({title:document.querySelector('article').innerText,paused:track.paused,time:track.currentTime,notice:notice.innerText})")
+ const query=async(peek='',check=false)=>{
+    const p=new Promise(resolve=>ipcMain.once('study:response',(_,id,s)=>resolve(s)))
+    wc.send('study:query','test',peek,check)
+    return p
+ }
+ const until=async(predicate,ms=3500)=>{
+   const deadline=Date.now()+ms
+   let current
+   do{
+     current=await query()
+     if(predicate(current))return current
+     await sleep(60)
+   }while(Date.now()<deadline)
+   throw Error('Timed out: '+JSON.stringify(current)+' '+JSON.stringify(await state()))
+ }
+ assert.equal((await query()).answer,'')
+ assert.equal((await query('original')).caption,'Alpha')
+ assert.equal((await query()).caption,'')
+ assert.equal((await query('',true)).answer,'Alpha')
+ act('rate.125');assert.equal((await query()).rate,'125')
+ act('rate.100');act('gap.0');act('loop.2');act('play')
+ await until(s=>s.playing==='1'&&s.summary.includes('第 2 / 2'))
+ await until(s=>s.playing==='0')
+ act('loop.1');act('repeat');await sleep(100);act('markA');await sleep(380);act('markB');await sleep(620)
+ assert.match((await query()).summary,/区间/)
+ assert.ok((await state()).time<.7)
+ act('unmark');act('flow')
+ await until(s=>s.flow==='1'&&s.rate==='80')
+ act('flow');assert.equal((await query()).flow,'0')
+ act('reason.3');act('known');assert.equal((await query()).star,'1')
+ act('star');assert.equal((await query()).star,'0')
+ await run("document.getElementById('written').value='alpha';document.getElementById('check').click()")
+ assert.match(await run("document.getElementById('checked').textContent"),/正确/)
+ log('PASS status, peek, rate, loop, A-B, stages, review, dictation')
+ act('loop.1');act('gap.0');act('flow')
+ const second=await until(s=>s.status.startsWith('2 / 2'),9500)
+ assert.equal(second.flow,'1')
+ assert.equal(second.status.startsWith('2 / 2'),true)
+ assert.equal(second.modeCaption,'none')
+ act('flow');act('previous');act('gap.2');act('loop.3')
+ await until(s=>s.summary.includes('等待中'))
+ act('play');await sleep(2100)
+ assert.equal((await query()).playing,'0')
+ act('loop.1');act('gap.0')
+ await query('original');await sleep(2000)
+ assert.equal((await state()).title,'原文与译文已隐藏')
+ log('PASS automatic next sentence, cancel during gap, peek expiry')
  act('reveal');await sleep(60);assert.equal((await state()).title,'Alpha')
  act('repeat');await sleep(1340)
  const first=await state();log(JSON.stringify(first));assert(first.paused&&first.time>=1&&first.time<1.25)

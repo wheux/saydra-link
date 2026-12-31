@@ -1,3 +1,4 @@
+import {checkWords,schedule,localDay} from '../src/renderer/practice'
 import {dailyState,difference,modes,renderCaption,syncDailyCaptions} from '../src/shared/captions'
 import {wav,reviewIndex} from '../src/renderer/study-audio'
 import assert from 'node:assert/strict'
@@ -11,7 +12,16 @@ assert.deepEqual(parseCues('[00:05]end',5),[])
 assert.equal(reviewIndex([0,3],3),0)
 assert.equal(reviewIndex([0,3],0),3)
 assert.equal(wav([new Float32Array(16000)],16000).size,32044)
-console.log('PASS SRT/LRC timing, repeats, overlaps and invalid input')
+assert.ok(checkWords("I'm here!", "im HERE."))
+assert.ok(!checkWords("now here", "nowhere"))
+assert.ok(!checkWords("", ""))
+let record={level:0,due:localDay()}
+for(const day of [1,3,7,15,30]){
+ record=schedule(record.level,true,record.due)
+ assert.equal(record.due,localDay()+day)
+}
+assert.deepEqual(schedule(4,false,100),{level:0,due:100})
+console.log('PASS graded review calendar and transcription comparison')
 
 const bilingual='Hello!\n你好！'
 for(const cue of [

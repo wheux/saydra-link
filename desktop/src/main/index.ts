@@ -3463,6 +3463,36 @@ function openStudy(): void {
   if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL) void win.loadURL(process.env.ELECTRON_RENDERER_URL+'/study.html')
   else void win.loadFile(join(import.meta.dirname,'../renderer/study.html'))
 }
+type ListeningState=Record<string,string>
+const readingRequests=new Map<string,(s:ListeningState)=>void>()
+ipcMain.on('study:response',(event,id:string,state:ListeningState)=>{
+  if(event.sender===studyWindow?.webContents)readingRequests.get(id)?.(state)
+})
+async function queryListening(source:string,peek:string,check:boolean):Promise<ListeningState>{
+  if(source==='study'){
+    const win=studyWindow
+    if(!win || win.isDestroyed() || win.webContents.isLoading())return {status:'在电脑托盘打开英语精听并选择材料'}
+    if(readingRequests.size>=3)return {status:'正在同步…'}
+    return new Promise(resolve=>{
+      const id=randomUUID()
+      const timeout=setTimeout(()=>{readingRequests.delete(id);resolve({status:'等待播放器响应'})},700)
+      readingRequests.set(id,state=>{clearTimeout(timeout);readingRequests.delete(id);resolve(state)})
+      win.webContents.send('study:query',id,peek,check)
+    })
+  }
+  const mode=dailyMode
+  const status={off:'请在电脑托盘开启每日英语听力遥控',foreground:'仅前台',background:'纯后台 · 恢复播放可能失败',assist:'临时切窗 · 请先停止打字半秒'}[mode]
+  if(mode==='off')return {mode,status}
+  const result=await helperCall('dailyStatus',{},800)
+  if(!result?.running || dailyMode!==mode)return {mode,status,note:'未检测到播放器，请打开每日英语听力'}
+  const playing=result.state==='Playing'?'1':result.state==='Paused'?'0':''
+  const state={mode,status,playing,summary:playing==='1'?'播放中':playing==='0'?'已暂停':'播放状态未知',modeCaption:''}
+  try{
+    const prefs=JSON.parse(await readFile(join(app.getPath('appData'),'ting_en','config.json'),'utf8'))
+    state.modeCaption=dailyState(prefs,source==='single')??''
+  }catch{}
+  return state
+}
 function controlStudy(action:string): string | Promise<string> {
   if(action.startsWith('daily.')) return dailyCommand(action.slice(6))
   if(action==='echo' && !activeSystemMicSessionId) return '请先开启 iPad 通用麦'
@@ -3660,6 +3690,7 @@ function startLanBridge(): void {
       },
       getVirtualMicState: () => ({ ...virtualMicState }),
 
+      onStudyQuery: queryListening,
       onVoiceControl: (action, session, token) => {
         if (!['begin','finish','cancel'].includes(action)) return controlStudy(action)
         if (session !== activeSystemMicSessionId || !virtualMicState.streaming) return '供音会话已结束'

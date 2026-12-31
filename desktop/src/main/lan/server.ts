@@ -73,6 +73,7 @@ export interface LanServerCallbacks {
     ocrReady?: boolean
   }
   getVirtualMicState?: () => VirtualMicState
+  onStudyQuery?: (source:string,peek:string,check:boolean)=>Promise<Record<string,string>>
   onVoiceControl?: (action: string, session: string, token: string) => string | Promise<string>
   onAudioStart: (
     session: AudioStartMsg,
@@ -1432,6 +1433,7 @@ export class LanBridgeServer {
 
   // ---------- 控制与文本消息处理 ----------
 
+  private readonly lastListeningQuery=new WeakMap<WebSocket,number>()
   private readonly voiceRequests = new WeakMap<WebSocket, Map<string,string>>()
   private async handleControlMessage(ws: WebSocket, device: StoredPairedDevice, text: string): Promise<void> {
     let msg: ClientControlMsg
@@ -1447,13 +1449,26 @@ export class LanBridgeServer {
         return
 
 
+      case 'study.query': {
+        if(this.clients.get(device.id)?.ws!==ws || typeof msg.id!=='string' || !/^[a-f0-9-]{36}$/i.test(msg.id) ||
+          !['study','daily','single'].includes(msg.source) || !['','original','translated'].includes(msg.peek))return
+        const now=Date.now()
+        if(msg.source!=='study' && now-(this.lastListeningQuery.get(ws)??0)<300)return
+        this.lastListeningQuery.set(ws,now)
+        const reply=this.primaryDeviceId===device.id
+          ? await this.opts.callbacks.onStudyQuery?.(msg.source,msg.peek,msg.check==='1').catch(()=>({status:'无法读取播放器状态'}))
+          : {status:'请先在电脑上将此 iPad 设为主设备'}
+        if(this.clients.get(device.id)?.ws===ws)
+          this.sendJson(ws,{...(this.primaryDeviceId===device.id?reply:{status:'请先设为主设备'}),type:'study.state',id:msg.id})
+        return
+      }
       case 'voice.control': {
         if (this.clients.get(device.id)?.ws !== ws || typeof msg.id !== 'string' || !/^[a-f0-9-]{36}$/i.test(msg.id)) return
         const seen = this.voiceRequests.get(ws) ?? new Map<string,string>()
         this.voiceRequests.set(ws, seen)
         let error = seen.get(msg.id)
         if (error === undefined) {
-          const study = ['play','previous','next','repeat','slower','faster','reveal','back','forward','star','review','echo','done','mine','compare','daily.play','daily.previous','daily.next','daily.back','daily.forward','daily.slower','daily.faster','daily.reveal','daily.translation'].includes(msg.action) ||
+          const study = (typeof msg.action==='string' && /^(?:loop\.[01235]|gap\.[01235]|rate\.(?:75|100|125|150)|reason\.[0-8]|filter\.[0-9]|flow|markA|markB|unmark|due|known|again)$/.test(msg.action)) || ['play','previous','next','repeat','slower','faster','reveal','back','forward','star','review','echo','done','mine','compare','daily.play','daily.previous','daily.next','daily.back','daily.forward','daily.slower','daily.faster','daily.reveal','daily.translation'].includes(msg.action) ||
             (typeof msg.action==='string' && /^(?:daily\.(?:single\.)?)?(?:none|original|translated|both)$/.test(msg.action))
           const allowed = study ? this.primaryDeviceId === device.id :
             ['begin','finish','cancel'].includes(msg.action) && this.audioSessions.currentPurpose === 'system_mic' &&

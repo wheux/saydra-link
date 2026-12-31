@@ -124,6 +124,7 @@ export interface OcrRecognizeMsg {
 
 export interface VoiceControl { type: 'voice.control'; id: string; action: string; session: string; token: string }
 export type ClientControlMsg =
+  | { type:'study.query';id:string;source:string;peek:string;check:string }
   | VoiceControl
   | AudioStartMsg
   | AudioEndMsg
