@@ -19,9 +19,15 @@ body{margin:0}section{border:1px solid #dde7e1;box-shadow:0 3px 8px #1c514205}
 header h1{margin-block:8px}.practice{padding-block:10px}
 #stats{font-size:14px}#notice:empty{display:none}button:active:not(:disabled){transform:translateY(1px)}
 @media(max-width:620px){main{padding:10px}section{padding:12px}button{padding:9px 11px}#study-none{margin-left:0}#study-play{min-width:80px}}
+#webUrl{min-width:160px;flex:1}#fetchLesson{background:#15564b;color:white}#bookmarks{max-width:48%}#importStatus{color:#15564b}#webTools{margin:6px 0 12px}#webTools small{letter-spacing:0;line-height:1.6}#webTools button{padding:9px 14px}
 </style></head><body><main>
-<header><h1>英语精听</h1><button id="load">选择音频与字幕</button><input id="files" hidden type="file" multiple accept="audio/*,.srt,.lrc"></header>
-<p id="info">同时选择一份音频和它的 SRT 或 LRC 字幕。材料仅在本窗口使用。双语字幕请在同一时间段内分行，或写成 Hello | 你好。仅显示已有字幕，不自动翻译。</p>
+<header><h1>英语精听</h1><button id="load">选择本地材料</button><input id="files" hidden type="file" multiple accept="audio/*,.srt,.lrc"></header>
+<div id="webTools">
+<div class="line"><input id="webUrl" aria-label="视频链接" maxlength="2048" placeholder="粘贴 YouTube 或 B 站视频链接"><button id="fetchLesson">导入精听</button><button hidden id="cancelImport">取消</button></div>
+<div class="line"><select id="bookmarks" aria-label="本机资源库"></select><button id="openLesson">打开</button><button id="forgetLesson">移除</button><label><input id="saveLesson" style="min-height:0" type="checkbox"> 保存导入材料</label></div>
+<small>仅导入获准使用的公开口语材料。限 30 分钟、音轨 64 MB。首次使用从 GitHub 下载校验过的 yt-dlp。没有英文字幕时在本机识别，不读取登录信息。</small>
+<div id="importStatus" role="status"></div></div>
+<p id="info">本地可只选音频自动识别，或同时选择音频和 SRT / LRC。中英文请在同一时间段分行或用 | 分隔。</p>
 <section><small id="count">单句精听　/　句末自动暂停</small>
 <article id="caption">请选择学习材料</article><input type="range" aria-label="本句播放位置" title="拖动定位，再点设 A 或设 B" id="progress" min="0" max="1" step="0.001" value="0">
 <footer><button id="study-slower">−</button><span id="rate">1.0×</span><button id="study-faster">＋</button><button id="study-none">全隐藏</button><button id="study-original">只看原文</button><button id="study-translated">只看译文</button><button id="study-both">双语</button></footer></section>

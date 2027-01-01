@@ -1,8 +1,16 @@
+import {videoURL,asSrt,subtitleRows} from '../src/shared/web-study'
 import {checkWords,schedule,localDay} from '../src/renderer/practice'
 import {dailyState,difference,modes,renderCaption,syncDailyCaptions} from '../src/shared/captions'
 import {wav,reviewIndex} from '../src/renderer/study-audio'
 import assert from 'node:assert/strict'
 import {parseCues} from '../src/renderer/study-cues'
+assert.equal(videoURL('https://youtu.be/jNQXAC9IVRw?share=123'),'https://www.youtube.com/watch?v=jNQXAC9IVRw')
+assert.equal(videoURL('https://www.bilibili.com/video/BV1xx411c7mD/?p=2&foo=3'),'https://www.bilibili.com/video/BV1xx411c7mD/?p=2')
+for(const bad of ['https://youtube.com.example.org/watch?v=jNQXAC9IVRw','file:///foo','https://user@youtu.be/jNQXAC9IVRw','https://localhost','--exec'])assert.throws(()=>videoURL(bad))
+const en=subtitleRows('WEBVTT\n\n00:00.000 --> 00:02.000\n<c>Hello</c>\n\n00:02.000 --> 00:04.000\nHello\nworld')
+const cn=subtitleRows('{"body":[{"from":0,"to":2,"content":"你好"}]}')
+assert.deepEqual(parseCues(asSrt(en,cn),4),[{start:0,end:2,text:'Hello\n你好'},{start:2,end:4,text:'world'}])
+console.log('PASS video link allowlist, VTT and bilingual timing')
 assert.deepEqual(parseCues('1\r\n00:00:01,250 --> 00:00:04,000\r\nOne\r\n\r\n2\r\n00:00:03,000 --> 00:00:07,000\r\nTwo',5),[
   {start:1.25,end:3,text:'One'},{start:3,end:5,text:'Two'}])
 assert.deepEqual(parseCues('[00:01.2][00:04]Again\n[00:02]Test',8),[

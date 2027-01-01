@@ -1,3 +1,4 @@
+import {initImports} from './study-import'
 import {wav,reviewIndex} from './study-audio'
 import {parseCues} from './study-cues'
 const el=(id:string)=>document.getElementById(id)!
@@ -194,13 +195,18 @@ function choose(n:number){
   track.currentTime=startAt()
   tick();render();play()
 }
+const loadAudio=initImports(openLesson)
 el('load').onclick=()=>files.click()
 files.onchange=async()=>{
   const all=Array.from(files.files??[])
   files.value=''
   const media=all.find(f=>!f.name.toLowerCase().endsWith('.lrc') && f.type.startsWith('audio/')||/\.(wav|mp3|m4a|ogg)$/i.test(f.name))
   const sub=all.find(f=>/\.(lrc|srt)$/i.test(f.name))
+  if(media&&!sub&&all.length===1){await loadAudio(media);return}
   if(!media||!sub||media===sub||all.length!==2||sub.size>5000000){el('notice').textContent='请选择一份音频和一份 5 MB 以内的字幕。';return}
+  await openLesson(media,sub)
+}
+async function openLesson(media:File,sub:File){
   const current=++epoch
   interrupt();resetTake();freshCue();resetRange();cards={};select('filter').selectedIndex=0;el('book').replaceChildren()
   lesson='saydra:study:'+JSON.stringify([media.name,media.lastModified,media.size,sub.name,sub.lastModified,sub.size])

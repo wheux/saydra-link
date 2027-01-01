@@ -15,6 +15,8 @@ import {
   Tray,
   BrowserWindow
 } from 'electron'
+import { importVideo } from './import-video'
+import { loadSenseVoice } from './asr/sensevoice'
 import { randomUUID } from 'node:crypto'
 import { dailyState, isMode, syncDailyCaptions } from '../shared/captions'
 import { cpSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
@@ -3447,6 +3449,24 @@ async function dailyCommand(action:string):Promise<string>{
 }
 let studyWindow: BrowserWindow | null = null
 let studyMic: string | null = null
+let importing:AbortController|undefined
+let english:ReturnType<typeof loadSenseVoice>|undefined
+ipcMain.handle('study:recognize',async(event,pcm:Float32Array)=>{
+  if(event.sender!==studyWindow?.webContents||!(pcm instanceof Float32Array)||pcm.length>16000*14)throw Error('Invalid clip')
+  english??=loadSenseVoice(modelsRoot(),2,'en').catch(e=>{english=undefined;throw e})
+  return (await english).transcribe(pcm,16000)
+})
+ipcMain.on('study:cancel',event=>{if(event.sender===studyWindow?.webContents)importing?.abort()})
+ipcMain.handle('study:import',async(event,input:string)=>{
+ if(event.sender!==studyWindow?.webContents||typeof input!=='string'||input.length>2048||process.platform!=='win32')return {error:'请使用 Windows 版精听'}
+ if(importing)return {error:'正在导入上一份视频'}
+ const controller=importing=new AbortController()
+ const timer=setTimeout(()=>controller.abort(),300000)
+ try{
+  return await importVideo(input,controller.signal,s=>{if(!event.sender.isDestroyed())event.sender.send('study:progress',s)})
+ }catch{return {error:controller.signal.aborted?'已取消或超时':'导入失败，请检查网络或改用本地文件'}}
+ finally{clearTimeout(timer);importing=undefined}
+})
 ipcMain.handle('study:tap',(event, enabled: boolean)=>{
   if (!studyWindow || studyWindow.isDestroyed() || event.sender!==studyWindow.webContents) return false
   studyMic = enabled===true && virtualMicState.streaming ? activeSystemMicSessionId : null
@@ -3457,7 +3477,7 @@ function openStudy(): void {
   const win = new BrowserWindow({width:940,height:780,minWidth:550,minHeight:510,
     webPreferences:{preload:join(import.meta.dirname,'../preload/study.cjs'),sandbox:true,nodeIntegration:false,contextIsolation:true,backgroundThrottling:false}})
   studyWindow = win
-  win.on('closed',()=>{ if (studyWindow === win) { studyMic=null; studyWindow = null } })
+  win.on('closed',()=>{ if (studyWindow === win) { importing?.abort();english=undefined;studyMic=null; studyWindow = null } })
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}))
   win.webContents.on('will-navigate',e=>e.preventDefault())
   if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL) void win.loadURL(process.env.ELECTRON_RENDERER_URL+'/study.html')

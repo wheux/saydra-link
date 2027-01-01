@@ -10,13 +10,13 @@ export interface LocalRecognizer {
   transcribe(samples: Float32Array, sampleRate: number): Promise<string>
 }
 
-export async function loadSenseVoice(modelsRoot: string, numThreads = 4): Promise<LocalRecognizer> {
+export async function loadSenseVoice(modelsRoot: string, numThreads = 4, language:'zh'|'en'='zh'): Promise<LocalRecognizer> {
   const sherpa = require('sherpa-onnx-node')
   const dir = join(modelsRoot, SENSEVOICE_DIR)
   const recognizer = await sherpa.OfflineRecognizer.createAsync({
     featConfig: { sampleRate: 16000, featureDim: 80 },
     modelConfig: {
-      senseVoice: { model: join(dir, 'model.int8.onnx'), language: 'zh', useInverseTextNormalization: 1 },
+      senseVoice: { model: join(dir, 'model.int8.onnx'), language, useInverseTextNormalization: 1 },
       tokens: join(dir, 'tokens.txt'),
       numThreads,
       provider: 'cpu',
