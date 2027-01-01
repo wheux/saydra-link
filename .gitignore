@@ -1,0 +1,24 @@
+# 本地运行环境与依赖（体积大、各机器不同，不提交到 GitHub）
+.venv/
+runtime/
+data/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# 本地密钥、Cookie 与临时文件
+*.key
+*.pem
+cookies*.txt
+*.tmp
+*.bak
+
+# 编辑器与系统文件
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store

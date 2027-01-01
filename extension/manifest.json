@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "浏览器精听助手",
+  "version": "1.0.0",
+  "description": "在 B 站（Edge）与 YouTube（Chrome）当前视频页一键提取纯音轨 M4A 与整句英文 SRT，直接导入 Saydra 精听。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAokdz6aOAV1ChEfwGtOIJWebrwqjmm687+w1Dmgzu81SH3PeT1+xImaRjh4N8el6v173gR+1RfEILevlfq65CuTjj+bQqxZDbUWoMvnKINjXhxsEMhNA8XorkQ1bFl5yMA47TB+klxRJFgidCYS+xhhZAmP6yG56YsAPysUQmJtawkvH21NtS+i+a6XB0s67oMWBUWIbyyJ/rUGdsjFJ/+lmp9N51xW+qrOLv3XHvRSSSIm9ZpjAGdlWBKqTeyuAN6gcDnQmbS6MZM2XbyhQRnRjBPljuYlLxQeziIwq5EJaA1ng9rp6J/huIk3Ox3zAMq89JkfY7gOT0RezVqKfPfwIDAQAB",
+  "permissions": [
+    "activeTab",
+    "nativeMessaging",
+    "storage"
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "浏览器精听助手",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}

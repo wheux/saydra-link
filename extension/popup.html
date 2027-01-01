@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>浏览器精听助手</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <img src="icons/icon32.png" alt="" class="brand-icon" />
+        <div>
+          <div class="brand-title">浏览器精听助手</div>
+          <div class="brand-sub">Saydra 原声音频 & 整句英文字幕</div>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button id="btn-refresh" class="icon-btn" title="重新读取当前页面">刷新</button>
+        <button id="btn-settings" class="icon-btn" title="设置与环境自检">设置</button>
+      </div>
+    </header>
+
+    <!-- 宿主不可用/全局错误提示 -->
+    <section id="host-error-banner" class="banner banner-error hidden"></section>
+
+    <!-- 首次使用环境检测面板（通过后日常默认隐藏） -->
+    <section id="env-panel" class="card hidden">
+      <div class="card-head">
+        <span class="card-title">首次环境检测</span>
+        <span id="env-badge" class="pill pill-info">检测中</span>
+      </div>
+      <p class="hint">仅首次使用或环境异常时检测，通过后日常打开将直接进入主界面。</p>
+      <ul id="env-list" class="env-list"></ul>
+      <div class="row-actions">
+        <button id="btn-recheck-env" class="btn btn-secondary">重新检测</button>
+        <button id="btn-close-env" class="btn btn-primary hidden">开始使用</button>
+      </div>
+    </section>
+
+    <!-- 主视图：当前视频 + 两个主操作按钮 -->
+    <main id="main-view">
+      <section class="card video-card">
+        <div class="card-head">
+          <div class="platform-wrap">
+            <span id="platform-pill" class="pill pill-muted">读取中</span>
+            <span id="part-pill" class="pill pill-accent hidden">P1</span>
+            <span id="duration-pill" class="pill pill-muted hidden">00:00</span>
+          </div>
+          <span id="probe-state" class="mini-note"></span>
+        </div>
+
+        <div id="video-title" class="video-title">正在读取当前标签页...</div>
+        <div id="video-subnote" class="video-subnote hidden"></div>
+
+        <div class="meta-row">
+          <span class="meta-label">保存目录</span>
+          <span id="output-dir-display" class="meta-value" title="">D:\精听材料</span>
+          <button id="btn-quick-dir" class="link-btn">修改</button>
+        </div>
+
+        <div id="existing-audio-tip" class="tip-box hidden">
+          已检测到当前视频的本地 M4A，可直接补做英文字幕，无需重复下载。
+        </div>
+
+        <div class="primary-actions">
+          <button id="btn-audio-only" class="btn btn-secondary" disabled>
+            <span class="btn-main-text">下载音频</span>
+            <span class="btn-sub-text">仅保留同名 M4A</span>
+          </button>
+          <button id="btn-audio-srt" class="btn btn-primary" disabled>
+            <span class="btn-main-text" id="btn-audio-srt-title">下载音频并生成英文字幕</span>
+            <span class="btn-sub-text" id="btn-audio-srt-sub">同名 M4A + 英文 SRT</span>
+          </button>
+        </div>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="chk-force-whisper" />
+          <span>强制本地重新识别（跳过平台字幕，直接用 Faster-Whisper small.en）</span>
+        </label>
+      </section>
+
+      <!-- 当前/最近任务状态卡片 -->
+      <section id="task-card" class="card task-card hidden">
+        <div class="card-head">
+          <span class="card-title">任务进度</span>
+          <span id="task-stage-pill" class="pill pill-info">处理中</span>
+        </div>
+        <div id="task-title" class="task-title"></div>
+        <div class="progress-track">
+          <div id="task-progress-bar" class="progress-fill" style="width: 0%"></div>
+        </div>
+        <div id="task-detail" class="task-detail"></div>
+        <div id="task-source" class="task-meta hidden"></div>
+        <div id="task-files" class="task-files hidden"></div>
+        <div id="task-review-box" class="review-box hidden"></div>
+        <div id="task-error-box" class="error-box hidden"></div>
+
+        <div id="task-actions" class="row-actions">
+          <button id="btn-cancel-task" class="btn btn-danger hidden">取消任务</button>
+          <button id="btn-open-folder" class="btn btn-primary hidden">打开文件夹</button>
+          <button id="btn-add-srt" class="btn btn-secondary hidden">补做英文字幕</button>
+          <button id="btn-retry-srt" class="btn btn-primary hidden">仅重试字幕</button>
+          <button id="btn-retry-task" class="btn btn-secondary hidden">重试</button>
+        </div>
+      </section>
+    </main>
+
+    <!-- 设置面板 -->
+    <section id="settings-view" class="card hidden">
+      <div class="card-head">
+        <span class="card-title">本地设置与环境自检</span>
+        <button id="btn-back-main" class="link-btn">返回</button>
+      </div>
+
+      <div class="field">
+        <label for="input-output-dir">保存目录（仅允许 D 盘子目录）</label>
+        <input id="input-output-dir" type="text" placeholder="D:\精听材料" />
+      </div>
+
+      <div class="field">
+        <label for="select-proxy-mode">网络代理模式</label>
+        <select id="select-proxy-mode">
+          <option value="system">跟随系统代理（YouTube 走系统代理，B 站直连）</option>
+          <option value="custom">手动指定代理</option>
+          <option value="direct">全部直连（不使用代理）</option>
+        </select>
+      </div>
+
+      <div id="custom-proxy-field" class="field hidden">
+        <label for="input-proxy-url">自定义代理地址</label>
+        <input id="input-proxy-url" type="text" placeholder="http://127.0.0.1:10808" />
+      </div>
+
+      <div class="field">
+        <label for="select-whisper-device">本地识别设备</label>
+        <select id="select-whisper-device">
+          <option value="auto">自动（GPU 可用时启用，不可用或显存不足回退 CPU INT8）</option>
+          <option value="cpu">强制 CPU INT8</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="input-cookies-file">可选：手动 cookies.txt 路径（默认留空）</label>
+        <input id="input-cookies-file" type="text" placeholder="留空即可；本工具绝不自动读取浏览器 Cookie" />
+      </div>
+
+      <div id="settings-msg" class="settings-msg hidden"></div>
+
+      <div class="row-actions">
+        <button id="btn-save-settings" class="btn btn-primary">保存设置</button>
+        <button id="btn-open-env-check" class="btn btn-secondary">环境自检</button>
+      </div>
+    </section>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>
