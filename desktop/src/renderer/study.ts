@@ -197,9 +197,32 @@ function choose(n:number){
 }
 const loadAudio=initImports(openLesson)
 el('load').onclick=()=>files.click()
-files.onchange=async()=>{
+el('helper').onclick=async()=>{
+  const api=window as unknown as {studyLink:{openHelper:()=>Promise<string>}}
+  try{notice(await api.studyLink.openHelper())}
+  catch{notice('下载助手启动失败，请检查桌面快捷方式')}
+}
+window.addEventListener('dragover',event=>{
+  if(!event.dataTransfer?.types.includes('Files'))return
+  event.preventDefault()
+  document.body.classList.add('dropping')
+})
+window.addEventListener('dragleave',event=>{
+  if(!event.relatedTarget)document.body.classList.remove('dropping')
+})
+window.addEventListener('drop',event=>{
+  document.body.classList.remove('dropping')
+  if(!event.dataTransfer?.types.includes('Files'))return
+  event.preventDefault()
+  void importFiles(Array.from(event.dataTransfer.files))
+})
+files.onchange=()=>{
   const all=Array.from(files.files??[])
   files.value=''
+  void importFiles(all)
+}
+async function importFiles(all:File[]){
+  if((el('load') as HTMLButtonElement).disabled){notice('请等待当前导入完成');return}
   const media=all.find(f=>!f.name.toLowerCase().endsWith('.lrc') && f.type.startsWith('audio/')||/\.(wav|mp3|m4a|ogg)$/i.test(f.name))
   const sub=all.find(f=>/\.(lrc|srt)$/i.test(f.name))
   if(media&&!sub&&all.length===1){await loadAudio(media);return}

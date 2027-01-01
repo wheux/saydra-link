@@ -3469,6 +3469,12 @@ ipcMain.handle('study:recognize',async(event,pcm:Float32Array)=>{
   return (await english).transcribe(pcm,16000)
 })
 ipcMain.on('study:cancel',event=>{if(event.sender===studyWindow?.webContents)importing?.abort()})
+ipcMain.handle('study:helper', async event => {
+  if (event.sender !== studyWindow?.webContents || process.platform !== 'win32') return '仅支持 Windows'
+  const shortcut = join(app.getPath('desktop'), '精听下载助手.lnk')
+  if (!existsSync(shortcut)) return '未找到桌面快捷方式「精听下载助手」'
+  return shell.openPath(shortcut)
+})
 ipcMain.handle('study:import',async(event,input:string)=>{
  if(event.sender!==studyWindow?.webContents||typeof input!=='string'||input.length>2048||process.platform!=='win32')return {error:'请使用 Windows 版精听'}
  if(importing)return {error:'正在导入上一份视频'}

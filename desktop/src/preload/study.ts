@@ -1,5 +1,6 @@
 import {contextBridge,ipcRenderer} from 'electron'
 contextBridge.exposeInMainWorld('studyLink',{
+ openHelper:()=>ipcRenderer.invoke('study:helper'),
  importVideo:(url:string)=>ipcRenderer.invoke('study:import',url),
  cancel:()=>ipcRenderer.send('study:cancel'),
  recognize:(pcm:Float32Array)=>ipcRenderer.invoke('study:recognize',pcm),
