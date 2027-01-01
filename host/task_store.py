@@ -264,7 +264,7 @@ def lookup_existing_audio(video_key: str, output_dir: str) -> Optional[str]:
     if not p.is_file():
         return None
     try:
-        if p.parent.resolve() != Path(output_dir).resolve():
+        if not p.resolve().is_relative_to(Path(output_dir).resolve()):
             return None
     except Exception:
         return None

@@ -82,6 +82,20 @@ def sanitize_filename(name: str, max_len: int = 80) -> str:
     return cleaned
 
 
+def create_material_folder(output_dir: Path, title: str) -> Path:
+    """Reserve a new folder without merging unrelated materials."""
+    name = sanitize_filename(title, max_len=78)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    number = 1
+    while True:
+        folder = output_dir / (name if number == 1 else f"{name} ({number})")
+        try:
+            folder.mkdir()
+            return folder
+        except FileExistsError:
+            number += 1
+
+
 def build_base_filename(
     *,
     title: str,
@@ -621,12 +635,18 @@ def download_and_extract_m4a(
         normalized=probed.normalized,
         output_dir=output_dir,
     )
-    dest_m4a = base_path.with_suffix(".m4a")
-    stats = convert_audio_to_m4a(
-        src_audio,
-        dest_m4a,
-        cfg=cfg,
-        expected_duration=probed.duration,
-        cancel_check=cancel_check,
-    )
+    folder = create_material_folder(output_dir, base_path.name)
+    dest_m4a = folder / f"{folder.name}.m4a"
+    try:
+        stats = convert_audio_to_m4a(
+            src_audio,
+            dest_m4a,
+            cfg=cfg,
+            expected_duration=probed.duration,
+            cancel_check=cancel_check,
+        )
+    except Exception:
+        if not any(folder.iterdir()):
+            folder.rmdir()
+        raise
     return dest_m4a, stats

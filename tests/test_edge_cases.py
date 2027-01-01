@@ -197,7 +197,7 @@ class TestEdgeCases(unittest.TestCase):
     def test_verify_real_m4a_files_audio_only(self) -> None:
         """用 ffprobe 验证实测生成的所有 M4A 文件均仅有音频流、无视频流。"""
         real_dir = Path(r"D:\精听材料\_verify_real")
-        m4as = list(real_dir.glob("*.m4a"))
+        m4as = list(real_dir.rglob("*.m4a"))
         self.assertGreaterEqual(len(m4as), 2, "实测目录中应有生成的 M4A 文件")
         for m4a in m4as:
             info = ffprobe_media(m4a)

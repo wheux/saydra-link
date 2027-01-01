@@ -12,6 +12,7 @@ os.environ["PYTHONUTF8"] = "1"
 from concurrent.futures import ThreadPoolExecutor
 from tkinter import filedialog, simpledialog
 from .translate_srt import translate
+from .local_audio import prepare_local_audio
 from . import desktop_key
 from .native_host import dispatch_request
 from .task_store import ACTIVE_STATES
@@ -72,6 +73,8 @@ class Downloader:
             self.key_state(bool(desktop_key.load()))
         except OSError:
             self.status.config(text="无法访问 Windows 凭据管理器")
+        self.local_button = ttk.Button(panel, text="导入本地音频并翻译", command=self.import_audio)
+        self.local_button.grid(row=10, column=0, columnspan=2, sticky="ew", pady=(10, 0))
         self.entry.bind("<Return>", lambda event: self.start.invoke())
         self.entry.focus_set()
         self.poll()
@@ -126,6 +129,25 @@ class Downloader:
             return
         self.key_state(False)
 
+    def import_audio(self):
+        source = filedialog.askopenfilename(
+            initialdir=self.output, filetypes=[("音频文件", "*.m4a *.mp3 *.wav *.flac *.ogg *.aac *.opus *.wma")])
+        if not source:
+            return
+        try:
+            key = desktop_key.load() or os.getenv("DEEPSEEK_API_KEY") or self.set_key()
+        except OSError:
+            messagebox.showerror("读取失败", "请检查 Windows 凭据管理器。")
+            return
+        if not key:
+            return
+        if not messagebox.askokcancel("导入本地音频", "本机识别英文，随后将字幕文本发送至 DeepSeek 翻译，按 API 用量计费。继续吗？"):
+            return
+        self.local_button.config(state="disabled", text="正在识别并翻译，请保持窗口打开…")
+        self.translate_button.config(state="disabled")
+        self.translation = self.pool.submit(prepare_local_audio, Path(source), self.output, key.strip())
+        self.root.after(300, self.check_translation)
+
     def translate_file(self):
         source = filedialog.askopenfilename(initialdir=self.output, filetypes=[("英文字幕", "*.srt")])
         if not source:
@@ -140,6 +162,7 @@ class Downloader:
         if not messagebox.askokcancel("翻译英文字幕", f"将《{Path(source).name}》的字幕文本发送至 DeepSeek，按 API 用量计费。继续吗？"):
             return
         self.translate_button.config(state="disabled", text="翻译中，请保持窗口打开…")
+        self.local_button.config(state="disabled")
         self.translation = self.pool.submit(translate, Path(source), key.strip())
         self.root.after(300, self.check_translation)
 
@@ -147,6 +170,7 @@ class Downloader:
         if not self.translation.done():
             self.root.after(300, self.check_translation)
             return
+        self.local_button.config(state="normal", text="导入本地音频并翻译")
         self.translate_button.config(state="normal", text="翻译英文 SRT → 双语字幕（DeepSeek）")
         try:
             dest = self.translation.result()
@@ -155,6 +179,7 @@ class Downloader:
         except Exception:
             messagebox.showerror("翻译失败", "请检查 API Key、余额、网络和文件权限。")
         else:
+            self.local_result_folder = self.material_folder = dest.parent
             messagebox.showinfo("翻译完成", f"双语字幕已保存到\n{dest}")
         finally:
             self.translation = None
@@ -179,6 +204,7 @@ class Downloader:
                 mode="audio_and_srt" if self.sub.get() else "audio"), auto_translate=self.auto.get())
             if not result["ok"]:
                 raise ValueError(result["error"])
+            self.local_result_folder = None
             self.active = result["task"]["task_id"]
             self.start.config(state="disabled")
             self.status.config(text="正在准备下载…")
@@ -192,7 +218,7 @@ class Downloader:
 
     def open_folder(self):
         self.output.mkdir(parents=True, exist_ok=True)
-        os.startfile(self.output)
+        os.startfile(self.material_folder)
 
     def poll(self):
         try:
@@ -202,7 +228,10 @@ class Downloader:
             self.start.config(state="disabled" if self.active else "normal")
             self.cancel.config(state="normal" if self.active else "disabled")
             self.output = Path(state["config"]["output_dir"])
-            self.folder.config(text="打开保存目录   " + str(self.output))
+            audio = task.get("audio_path")
+            recent = Path(audio).parent if audio and Path(audio).is_file() else self.output
+            self.material_folder = getattr(self, "local_result_folder", None) or recent
+            self.folder.config(text="打开材料文件夹   " + self.material_folder.name)
             self.progress["value"] = task.get("progress") or 0
             title = task.get("title") or task.get("video_id") or ""
             detail = task.get("error") or task.get("stage_label") or "等待粘贴链接"
