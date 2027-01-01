@@ -45,3 +45,5 @@ publish:
   provider: github
   owner: wheux
   repo: saydra-link
+
+afterPack: scripts/verify-windows-package.cjs
