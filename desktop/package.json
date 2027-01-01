@@ -1,7 +1,7 @@
 {
   "name": "saydra-link",
   "productName": "Saydra Link",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "Saydra Link v0.7.2：AI 对话草稿、口述纠错、主麦切换、多设备同时在线协同、USB 有线直连、48kHz 宽频降噪通用麦、拍题识数理化公式、万能剪贴板与悬浮条拖拽快传",
   "private": true,
   "type": "module",

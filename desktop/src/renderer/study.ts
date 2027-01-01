@@ -190,7 +190,7 @@ function play(){
 function choose(n:number){
   if(n<0||n>=cues.length)return
   interrupt()
-  if(index!==n){resetRange();freshCue();captions="none";resetTake();notice("")}
+  if(index!==n){resetRange();freshCue();resetTake();notice("")}
   index=n;save();update()
   track.currentTime=startAt()
   tick();render();play()
