@@ -135,6 +135,8 @@ declare global {
       updateState(): Promise<UpdateState>
       updateCheck(): Promise<void>
       updateInstall(): Promise<void>
+      windowsListening: boolean
+      listening(action: 'study' | 'daily'): void
       dimTitleBar(dim: boolean): void
       onUpdateChanged(cb: (s: UpdateState) => void): void
       // LAN 手机互联

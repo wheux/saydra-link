@@ -3161,6 +3161,14 @@ function wireIpc(): void {
   ipcMain.handle(HUB.updateState, () => getUpdateState())
   ipcMain.handle(HUB.updateCheck, () => checkForUpdates())
   ipcMain.handle(HUB.updateInstall, () => installUpdate())
+  ipcMain.on(HUB.listening, (event, action) => {
+    const hub = getHub()
+    if (!hub || event.sender !== hub.webContents) return
+    if (action === 'study') openStudy()
+    if (action === 'daily' && process.platform === 'win32') {
+      Menu.buildFromTemplate(dailyMenu()).popup({ window: hub })
+    }
+  })
   ipcMain.on(HUB.dimTitleBar, (_e, dim: boolean) => dimHubTitleBar(dim))
   ipcMain.handle(HUB.permissions, () => (isMac ? macPermissions(usesFn(), Boolean(stopKeyHook)) : null))
   ipcMain.handle(HUB.grantPermission, (_e, kind: MacPermission) => isMac && grantMacPermission(kind))
@@ -3358,6 +3366,15 @@ async function shootUpdate(dir: string, name: string): Promise<void> {
   app.exit(0)
 }
 
+function dailyMenu(): Electron.MenuItemConstructorOptions[] {
+  return [
+        { label: '关闭', type:'radio', checked:dailyMode==='off', click:()=>{dailyMode='off';refreshTray()} },
+        { label: '仅前台', type:'radio', checked:dailyMode==='foreground', click:()=>{dailyMode='foreground';refreshTray()} },
+        { label: '纯后台播放 / 暂停（实验性）', type:'radio', checked:dailyMode==='background', click:()=>{dailyMode='background';refreshTray()} },
+        { label: '临时切窗遥控（操作后切回）', type:'radio', checked:dailyMode==='assist', click:()=>{dailyMode='assist';refreshTray()} }
+      ]
+}
+
 function refreshTray(): void {
   const update = getUpdateState()
   const key = shortcutLabel(getShortcuts().dictate)
@@ -3365,12 +3382,7 @@ function refreshTray(): void {
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: '英语精听', click: openStudy },
-      { label: '每日英语听力遥控', visible: process.platform==='win32', submenu: [
-        { label: '关闭', type:'radio', checked:dailyMode==='off', click:()=>{dailyMode='off'} },
-        { label: '仅前台', type:'radio', checked:dailyMode==='foreground', click:()=>{dailyMode='foreground'} },
-        { label: '纯后台播放 / 暂停（实验性）', type:'radio', checked:dailyMode==='background', click:()=>{dailyMode='background'} },
-        { label: '临时切窗遥控（操作后切回）', type:'radio', checked:dailyMode==='assist', click:()=>{dailyMode='assist'} }
-      ] },
+      { label: '每日英语听力遥控', visible: process.platform==='win32', submenu: dailyMenu() },
       { label: '打开 Saydra Link 主页', click: () => openHub('home') },
       { label: '拍题 / 截图识公式', click: () => openHub('ocr') },
       { label: '万能剪贴板', click: () => openHub('clipboard') },

@@ -169,6 +169,8 @@ const api = {
   updateState: (): Promise<UpdateState> => ipcRenderer.invoke(HUB.updateState),
   updateCheck: (): Promise<void> => ipcRenderer.invoke(HUB.updateCheck),
   updateInstall: (): Promise<void> => ipcRenderer.invoke(HUB.updateInstall),
+  windowsListening: process.platform === 'win32',
+  listening: (action: 'study' | 'daily') => ipcRenderer.send(HUB.listening, action),
   dimTitleBar: (dim: boolean) => ipcRenderer.send(HUB.dimTitleBar, dim),
   onUpdateChanged: (cb: (s: UpdateState) => void) => on(HUB.updateChanged, cb),
   // LAN & USB 手机互联（v0.6.0 支持多设备并发在线与 USB 有线直连）

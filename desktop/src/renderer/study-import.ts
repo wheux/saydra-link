@@ -7,19 +7,34 @@ const el=(id:string)=>document.getElementById(id)!
 const button=(id:string)=>el(id) as HTMLButtonElement
 const show=(s:string)=>{el('importStatus').textContent=s}
 const database=new Promise<IDBDatabase>((resolve,reject)=>{
- const req=indexedDB.open('saydra-listening',1)
- req.onupgradeneeded=()=>{req.result.createObjectStore('lessons',{keyPath:'id'})}
+ const req=indexedDB.open('saydra-listening',2)
+ req.onupgradeneeded=()=>{
+   if(!req.result.objectStoreNames.contains('lessons')) req.result.createObjectStore('lessons',{keyPath:'id'})
+   req.result.createObjectStore('resume')
+ }
  req.onsuccess=()=>resolve(req.result)
  req.onerror=()=>reject(req.error)
 })
-async function db<T>(work:(store:IDBObjectStore)=>IDBRequest<T>){
+async function db<T>(work:(store:IDBObjectStore)=>IDBRequest<T>,name='lessons'){
  const conn=await database
  return new Promise<T>((resolve,reject)=>{
-   const tx=conn.transaction('lessons','readwrite')
-   const request=work(tx.objectStore('lessons'))
+   const tx=conn.transaction(name,'readwrite')
+   const request=work(tx.objectStore(name))
    tx.oncomplete=()=>resolve(request.result)
    tx.onabort=()=>reject(tx.error)
  })
+}
+type Recent = {id:string} | {media:File;sub:File}
+export async function remember(media:File,sub:File,id?:string){
+ try{
+   const recent:Recent=id?{id}:{media,sub}
+   await db(store=>store.put(recent,'last'),'resume')
+ }catch{show('本机空间不足或不可用，未能保存上次材料')}
+}
+export async function resume(){
+ const recent=await db<Recent|undefined>(store=>store.get('last'),'resume')
+ if(recent && 'id' in recent)return db<Lesson|undefined>(store=>store.get(recent.id))
+ return recent
 }
 let stopped=false,busy=false
 function check(){if(stopped)throw Error('已取消')}
@@ -58,7 +73,7 @@ async function recognize(file:File){
  }
  return rows
 }
-export function initImports(open:(audio:File,sub:File)=>void){
+export function initImports(open:(audio:File,sub:File,id?:string)=>void){
  const field=el('webUrl') as HTMLInputElement
  const keep=el('saveLesson') as HTMLInputElement
  const picker=el('bookmarks') as HTMLSelectElement
@@ -71,7 +86,7 @@ export function initImports(open:(audio:File,sub:File)=>void){
  button('openLesson').onclick=async()=>{
   if(!picker.value||busy)return
   try{const lesson=await db(s=>s.get(picker.value)) as Lesson
-   open(lesson.media,lesson.sub);show('已打开 · '+lesson.title)
+   open(lesson.media,lesson.sub,lesson.id);show('已打开 · '+lesson.title)
   }catch{show('无法打开本机材料')}
  }
  button('forgetLesson').onclick=async()=>{
@@ -105,11 +120,12 @@ export function initImports(open:(audio:File,sub:File)=>void){
     if(!en.length)throw Error('没有识别到语音，请改用配套 SRT 或 LRC 字幕')
     const sub=new File([asSrt(en,cn)],title+'.srt',{type:'text/plain',lastModified:0})
     let note=(generated?'英文由本机按停顿分段识别，可能有误':'已读取英文字幕')+(cn.length?' · 已匹配中文轨':' · 未提供中文轨')
+    let savedId:string|undefined
     if(keep.checked){
-     try{await db(s=>s.put({id,title,media,sub}));await refresh();picker.value=id;note+=' · 已保存到本机'}
+     try{await db(s=>s.put({id,title,media,sub}));savedId=id;await refresh();picker.value=id;note+=' · 已保存到本机'}
      catch{note+=' · 本机保存失败，仍可练习'}
     }
-    check();open(media,sub);show(note)
+    check();open(media,sub,savedId);show(note)
   }catch(err){show(stopped?'已取消':err instanceof Error?err.message:'导入失败')}
   finally{busy=false;button('fetchLesson').disabled=button('load').disabled=false;button('cancelImport').hidden=true}
  }

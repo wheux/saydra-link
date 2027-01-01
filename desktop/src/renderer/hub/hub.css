@@ -87,6 +87,7 @@ button {
   fill: var(--text-1);
 }
 .nav {
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 2px;

@@ -131,6 +131,14 @@ function App() {
                 <span>{n.label}</span>
               </button>
             ))}
+            <button type="button" class="nav-item" onClick={() => window.rea.listening('study')}>
+              <Icon name="volume" /><span>英语精听</span>
+            </button>
+            {window.rea.windowsListening && (
+              <button type="button" class="nav-item" onClick={() => window.rea.listening('daily')}>
+                <Icon name="system" /><span>每日英语听力遥控</span>
+              </button>
+            )}
           </nav>
           <div class="sidebar-bottom">
             <button type="button" class="nav-item" onClick={() => setSettings('settings')}>

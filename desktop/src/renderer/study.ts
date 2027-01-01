@@ -1,4 +1,4 @@
-import {initImports} from './study-import'
+import {initImports,remember,resume} from './study-import'
 import {wav,reviewIndex} from './study-audio'
 import {parseCues} from './study-cues'
 const el=(id:string)=>document.getElementById(id)!
@@ -206,7 +206,10 @@ files.onchange=async()=>{
   if(!media||!sub||media===sub||all.length!==2||sub.size>5000000){el('notice').textContent='请选择一份音频和一份 5 MB 以内的字幕。';return}
   await openLesson(media,sub)
 }
-async function openLesson(media:File,sub:File){
+void resume().then(last=>{
+  if(last && epoch===0) return openLesson(last.media,last.sub,undefined,true)
+}).catch(()=>notice('上次材料无法恢复，请重新选择'))
+async function openLesson(media:File,sub:File,id?:string,resuming=false){
   const current=++epoch
   interrupt();resetTake();freshCue();resetRange();cards={};select('filter').selectedIndex=0;el('book').replaceChildren()
   lesson='saydra:study:'+JSON.stringify([media.name,media.lastModified,media.size,sub.name,sub.lastModified,sub.size])
@@ -222,6 +225,7 @@ async function openLesson(media:File,sub:File){
   track.onloadedmetadata=()=>{
     cues=parseCues(text,track.duration)
     if(!cues.length){el('caption').textContent='没有找到有效字幕时间轴';return}
+    if(!resuming) void remember(media,sub,id)
     restore();track.currentTime=cues[index].start
     render();tick()
   }
